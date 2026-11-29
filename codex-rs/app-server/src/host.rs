@@ -113,6 +113,16 @@ pub trait AppServerHost: Send + Sync {
         None
     }
 
+    /// Whether `thread/fork`, or `thread/resume` of a thread that is not
+    /// running, is refused, and why: both build the thread's configuration
+    /// from the server's files and the request, without
+    /// [`AppServerHost::thread_config`]. `thread_id` is the thread the
+    /// request names, when it names one by a valid id. `None` lets the
+    /// request go on.
+    fn thread_reload_refused(&self, _thread_id: Option<ThreadId>) -> Option<String> {
+        None
+    }
+
     /// The decision a thread's approval takes when a client answers it with
     /// `decision`, for a command, a file change or a command's network
     /// access. The host may narrow it, for example to
