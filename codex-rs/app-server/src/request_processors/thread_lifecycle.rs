@@ -507,6 +507,9 @@ async fn start_listener(
     } = listener_task_context;
     let outgoing_for_task = Arc::clone(&outgoing);
     tokio::spawn(async move {
+        if let Some(host) = &host {
+            thread_state.lock().await.host = Some((host.clone(), conversation_id));
+        }
         let shutdown_complete = loop {
             tokio::select! {
                 biased;
@@ -562,6 +565,15 @@ async fn start_listener(
                             .then(|| thread_state.turn_summary.clone());
                         (thread_state.experimental_raw_events, terminal)
                     };
+                    // An approval the host decides itself reaches no client.
+                    if let Some(host) = &host
+                        && let Some(op) = crate::host::host_approval(host, conversation_id, &event.msg)
+                    {
+                        if let Err(err) = conversation.submit(op).await {
+                            tracing::warn!("failed to submit the host's approval decision: {err}");
+                        }
+                        continue;
+                    }
                     if matches!(
                         &event.msg,
                         EventMsg::RawResponseItem(_) | EventMsg::RawResponseCompleted(_) | EventMsg::PrivateSessionEvent(_)

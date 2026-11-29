@@ -142,6 +142,9 @@ pub(crate) struct ThreadState {
     evict_superseded_agent_text: bool,
     listener_thread: Option<Weak<CodexThread>>,
     watch_registration: WatchRegistration,
+    /// The server's host, if it has one, and this thread's id, for the
+    /// decisions clients send on the thread's approvals.
+    pub(crate) host: Option<(crate::AppServerHostHandle, codex_protocol::ThreadId)>,
 }
 
 impl ThreadState {

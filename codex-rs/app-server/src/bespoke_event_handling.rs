@@ -2043,6 +2043,10 @@ async fn on_file_change_request_approval_response(
             ReviewDecision::denied("approval request failed")
         }
     };
+    let decision = {
+        let host = thread_state.lock().await.host.clone();
+        crate::host::host_client_decision(host.as_ref(), decision)
+    };
 
     let op = match decision {
         ReviewDecision::Abort => Op::CancelPatchApproval {
@@ -2151,6 +2155,23 @@ async fn on_command_execution_request_approval_response(
                 ReviewDecision::denied("approval request failed"),
                 Some(CommandExecutionStatus::Failed),
             )
+        }
+    };
+
+    // A decision the host narrows is applied as narrowed; one it turns into
+    // a refusal leaves the command declined.
+    let (decision, completion_status) = {
+        let host = thread_state.lock().await.host.clone();
+        let narrowed = crate::host::host_client_decision(host.as_ref(), decision.clone());
+        if narrowed == decision {
+            (decision, completion_status)
+        } else {
+            let declined = matches!(
+                narrowed,
+                ReviewDecision::Denied { .. } | ReviewDecision::Abort
+            )
+            .then_some(CommandExecutionStatus::Declined);
+            (narrowed, declined.or(completion_status))
         }
     };
 
