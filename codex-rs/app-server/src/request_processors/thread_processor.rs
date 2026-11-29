@@ -523,6 +523,7 @@ pub(crate) struct ThreadRequestProcessor {
     pub(super) skills_watcher: Arc<SkillsWatcher>,
     pub(super) turn_cost_worker: Option<crate::turn_cost_worker::TurnCostWorkerHandle>,
     pub(super) initial_config_warnings: Arc<Vec<ConfigWarningNotification>>,
+    pub(super) host: Option<crate::AppServerHostHandle>,
 }
 
 /// Whether resume attaches a client or restores a cold runtime during daemon startup.
@@ -563,6 +564,7 @@ impl ThreadRequestProcessor {
         turn_cost_worker: Option<crate::turn_cost_worker::TurnCostWorkerHandle>,
         initial_config_warnings: Vec<ConfigWarningNotification>,
         sample_responses: Arc<crate::thread_sample::SampleResponseRegistry>,
+        host: Option<crate::AppServerHostHandle>,
     ) -> Self {
         Self {
             auth_manager,
@@ -584,6 +586,7 @@ impl ThreadRequestProcessor {
             skills_watcher,
             turn_cost_worker,
             initial_config_warnings: Arc::new(initial_config_warnings),
+            host,
         }
     }
 
@@ -1227,6 +1230,7 @@ impl ThreadRequestProcessor {
             codex_home: self.config.codex_home.to_path_buf(),
             skills_watcher: Arc::clone(&self.skills_watcher),
             turn_cost_worker: self.turn_cost_worker.clone(),
+            host: self.host.clone(),
         }
     }
 
@@ -1269,6 +1273,16 @@ impl ThreadRequestProcessor {
         client_mcp_extensions: ClientMcpExtensions,
         request_context: RequestContext,
     ) -> Result<(), JSONRPCErrorError> {
+        // A host that embeds the server may build this thread's configuration
+        // itself; the request's own settings then shape nothing.
+        let host_config = match &self.host {
+            Some(host) => match host.thread_config(&params).await {
+                Some(Ok(config)) => Some(config),
+                Some(Err(message)) => return Err(invalid_request(message)),
+                None => None,
+            },
+            None => None,
+        };
         let ThreadStartParams {
             model,
             model_provider,
@@ -1357,6 +1371,7 @@ impl ThreadRequestProcessor {
             codex_home: self.config.codex_home.to_path_buf(),
             skills_watcher: Arc::clone(&self.skills_watcher),
             turn_cost_worker: self.turn_cost_worker.clone(),
+            host: self.host.clone(),
         };
         let request_trace = request_context.request_trace();
         let config_manager = self.config_manager.clone();
@@ -1374,6 +1389,7 @@ impl ThreadRequestProcessor {
                 app_server_client_version,
                 client_mcp_extensions,
                 config,
+                host_config,
                 typesafe_overrides,
                 dynamic_tools,
                 selected_capability_roots.unwrap_or_default(),
@@ -1456,6 +1472,7 @@ impl ThreadRequestProcessor {
         app_server_client_version: Option<String>,
         client_mcp_extensions: ClientMcpExtensions,
         config_overrides: Option<HashMap<String, serde_json::Value>>,
+        host_config: Option<Config>,
         typesafe_overrides: ConfigOverrides,
         dynamic_tools: Option<Vec<DynamicToolSpec>>,
         selected_capability_roots: Vec<SelectedCapabilityRoot>,
@@ -1472,11 +1489,19 @@ impl ThreadRequestProcessor {
         initial_config_warnings: Arc<Vec<ConfigWarningNotification>>,
     ) -> Result<(), JSONRPCErrorError> {
         let thread_start_started_at = std::time::Instant::now();
-        let requested_cwd = typesafe_overrides.cwd.clone();
-        let mut config = config_manager
-            .load_with_overrides(config_overrides.clone(), typesafe_overrides.clone())
-            .await
-            .map_err(|err| config_load_error(&err))?;
+        // The host's configuration is final: no project trust is inferred
+        // or written for it.
+        let requested_cwd = match host_config {
+            Some(_) => None,
+            None => typesafe_overrides.cwd.clone(),
+        };
+        let mut config = match host_config {
+            Some(config) => config,
+            None => config_manager
+                .load_with_overrides(config_overrides.clone(), typesafe_overrides.clone())
+                .await
+                .map_err(|err| config_load_error(&err))?,
+        };
         if config.ephemeral && daybreak_enabled.is_some() {
             return Err(invalid_request(
                 "daybreakEnabled is not supported for ephemeral threads",

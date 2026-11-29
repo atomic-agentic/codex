@@ -242,6 +242,17 @@ pub(super) async fn build_test_processor(
     Arc<MessageProcessor>,
     mpsc::Receiver<crate::outgoing_message::OutgoingEnvelope>,
 ) {
+    build_test_processor_with_host(config, auth_manager, /*host*/ None).await
+}
+
+pub(super) async fn build_test_processor_with_host(
+    config: Arc<Config>,
+    auth_manager: Arc<AuthManager>,
+    host: Option<crate::AppServerHostHandle>,
+) -> (
+    Arc<MessageProcessor>,
+    mpsc::Receiver<crate::outgoing_message::OutgoingEnvelope>,
+) {
     let (outgoing_tx, outgoing_rx) = mpsc::channel(16);
     let config_manager = ConfigManager::new(
         config.codex_home.to_path_buf(),
@@ -288,6 +299,7 @@ pub(super) async fn build_test_processor(
         rpc_transport: AppServerRpcTransport::Stdio,
         remote_control_handle: None,
         plugin_startup_tasks: Some(PluginStartupConfig::Current),
+        host,
     }));
     (processor, outgoing_rx)
 }

@@ -1,0 +1,300 @@
+//! An embedding host's decisions reach the threads the server starts, and
+//! without a host the server decides as it always has.
+
+use super::ConnectionSessionState;
+use super::MessageProcessor;
+use super::message_processor_tracing_tests::build_test_processor;
+use super::message_processor_tracing_tests::build_test_processor_with_host;
+use crate::AppServerHost;
+use crate::AppServerHostHandle;
+use crate::AppServerRuntimeOptions;
+use crate::outgoing_message::ConnectionId;
+use crate::outgoing_message::OutgoingEnvelope;
+use crate::outgoing_message::OutgoingMessage;
+use crate::transport::AppServerTransport;
+use crate::transport::ConnectionOrigin;
+use anyhow::Result;
+use codex_app_server_protocol::RequestId;
+use codex_app_server_protocol::ThreadStartParams;
+use codex_app_server_protocol::ThreadStartResponse;
+use codex_core::config::Config;
+use codex_core::config::ConfigBuilder;
+use codex_login::AuthManager;
+use codex_protocol::ThreadId;
+use codex_protocol::protocol::Event;
+use futures::future::BoxFuture;
+use pretty_assertions::assert_eq;
+use serde_json::json;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+use tempfile::TempDir;
+use tokio::sync::mpsc;
+
+/// A host that builds every thread's configuration itself, with its own
+/// working directory, refuses a request named `refuse`, and records what it
+/// was asked and what it saw.
+struct RecordingHost {
+    home: PathBuf,
+    cwd: PathBuf,
+    asked: Mutex<Vec<ThreadStartParams>>,
+    seen: Mutex<Vec<ThreadId>>,
+}
+
+impl AppServerHost for RecordingHost {
+    fn thread_config<'a>(
+        &'a self,
+        params: &'a ThreadStartParams,
+    ) -> BoxFuture<'a, Option<Result<Config, String>>> {
+        Box::pin(async move {
+            self.asked
+                .lock()
+                .expect("host record lock")
+                .push(params.clone());
+            if params.service_name.as_deref() == Some("refuse") {
+                return Some(Err("the host refuses this thread".to_string()));
+            }
+            let config = ConfigBuilder::default()
+                .codex_home(self.home.clone())
+                .fallback_cwd(Some(self.cwd.clone()))
+                .build()
+                .await
+                .map_err(|err| err.to_string());
+            Some(config.map(|mut config| {
+                config.ephemeral = true;
+                config
+            }))
+        })
+    }
+
+    fn on_thread_event(&self, thread_id: ThreadId, _event: &Event) {
+        self.seen.lock().expect("host record lock").push(thread_id);
+    }
+}
+
+async fn processor(
+    home: &TempDir,
+    host: Option<AppServerHostHandle>,
+) -> Result<(
+    Arc<MessageProcessor>,
+    mpsc::Receiver<OutgoingEnvelope>,
+    Arc<ConnectionSessionState>,
+)> {
+    let config = Arc::new(
+        ConfigBuilder::default()
+            .codex_home(home.path().to_path_buf())
+            .build()
+            .await?,
+    );
+    let auth =
+        AuthManager::shared_from_config(config.as_ref(), /*enable_codex_api_key_env*/ false)
+            .await?;
+    let (processor, outgoing) = match host {
+        Some(host) => build_test_processor_with_host(config, auth, Some(host)).await,
+        None => build_test_processor(config, auth).await,
+    };
+    let session = Arc::new(ConnectionSessionState::new(ConnectionOrigin::WebSocket));
+    send(
+        &processor,
+        &session,
+        json!({"id": 1, "method": "initialize", "params": {
+            "clientInfo": {"name": "host-test", "version": "1"},
+            "capabilities": {"experimentalApi": true}
+        }}),
+    )
+    .await;
+    Ok((processor, outgoing, session))
+}
+
+const CONNECTION: ConnectionId = ConnectionId(1);
+
+/// Runs `future` on a runtime whose threads have the stack a thread start
+/// needs, as the crate's other thread tests do.
+fn with_stack<F>(future: F) -> Result<()>
+where
+    F: std::future::Future<Output = Result<()>> + Send + 'static,
+{
+    const STACK: usize = 16 * 1024 * 1024;
+    std::thread::Builder::new()
+        .stack_size(STACK)
+        .spawn(move || {
+            tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(2)
+                .thread_stack_size(STACK)
+                .enable_all()
+                .build()?
+                .block_on(future)
+        })?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+async fn send(
+    processor: &Arc<MessageProcessor>,
+    session: &Arc<ConnectionSessionState>,
+    request: serde_json::Value,
+) {
+    processor
+        .process_request(
+            CONNECTION,
+            serde_json::from_value(request).expect("JSON-RPC request"),
+            &AppServerTransport::WebSocket {
+                bind_address: "127.0.0.1:0".parse().expect("loopback address"),
+            },
+            Arc::clone(session),
+        )
+        .await;
+}
+
+/// The result or error the server sent for request `id`.
+async fn reply(
+    outgoing: &mut mpsc::Receiver<OutgoingEnvelope>,
+    id: i64,
+) -> Result<serde_json::Value, String> {
+    loop {
+        let envelope = tokio::time::timeout(Duration::from_secs(30), outgoing.recv())
+            .await
+            .expect("timed out waiting for a reply")
+            .expect("outgoing channel closed");
+        let OutgoingEnvelope::ToConnection { message, .. } = envelope else {
+            continue;
+        };
+        match message {
+            OutgoingMessage::Response(response) if response.id == RequestId::Integer(id) => {
+                return Ok(serde_json::to_value(response.result).expect("result serializes"));
+            }
+            OutgoingMessage::Error(error) if error.id == RequestId::Integer(id) => {
+                return Err(error.error.message);
+            }
+            _ => {}
+        }
+    }
+}
+
+#[test]
+fn runtime_options_have_no_host_by_default() {
+    assert_eq!(AppServerRuntimeOptions::default().host, None);
+}
+
+#[test]
+fn without_a_host_thread_start_uses_the_requested_cwd() -> Result<()> {
+    with_stack(without_a_host_thread_start_uses_the_requested_cwd_inner())
+}
+
+async fn without_a_host_thread_start_uses_the_requested_cwd_inner() -> Result<()> {
+    let home = TempDir::new()?;
+    let requested = TempDir::new()?;
+    let (processor, mut outgoing, session) = processor(&home, None).await?;
+    let _ = reply(&mut outgoing, 1).await;
+    send(
+        &processor,
+        &session,
+        json!({"id": 2, "method": "thread/start", "params": {
+            "ephemeral": true,
+            "cwd": requested.path(),
+        }}),
+    )
+    .await;
+    let started: ThreadStartResponse = serde_json::from_value(
+        reply(&mut outgoing, 2)
+            .await
+            .expect("thread/start succeeds"),
+    )?;
+    assert_eq!(
+        started.cwd.as_path(),
+        requested.path().canonicalize()?.as_path()
+    );
+    Ok(())
+}
+
+#[test]
+fn a_host_builds_the_thread_config_and_sees_its_events() -> Result<()> {
+    with_stack(a_host_builds_the_thread_config_and_sees_its_events_inner())
+}
+
+async fn a_host_builds_the_thread_config_and_sees_its_events_inner() -> Result<()> {
+    let home = TempDir::new()?;
+    let hosts_cwd = TempDir::new()?;
+    let requested = TempDir::new()?;
+    let host = Arc::new(RecordingHost {
+        home: home.path().to_path_buf(),
+        cwd: hosts_cwd.path().canonicalize()?,
+        asked: Mutex::new(Vec::new()),
+        seen: Mutex::new(Vec::new()),
+    });
+    let handle = AppServerHostHandle::new(Arc::clone(&host) as Arc<dyn AppServerHost>);
+    let (processor, mut outgoing, session) = processor(&home, Some(handle)).await?;
+    let _ = reply(&mut outgoing, 1).await;
+    send(
+        &processor,
+        &session,
+        json!({"id": 2, "method": "thread/start", "params": {
+            "ephemeral": true,
+            "cwd": requested.path(),
+            "serviceName": "atom",
+        }}),
+    )
+    .await;
+    let started: ThreadStartResponse = serde_json::from_value(
+        reply(&mut outgoing, 2)
+            .await
+            .expect("thread/start succeeds"),
+    )?;
+    // The host's working directory, not the request's.
+    assert_eq!(
+        started.cwd.as_path(),
+        hosts_cwd.path().canonicalize()?.as_path()
+    );
+    let asked = host.asked.lock().expect("host record lock").clone();
+    assert_eq!(asked.len(), 1);
+    assert_eq!(asked[0].service_name.as_deref(), Some("atom"));
+    // The host sees the thread's events in-process.
+    let thread_id = ThreadId::from_string(&started.thread.id)?;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !host
+        .seen
+        .lock()
+        .expect("host record lock")
+        .contains(&thread_id)
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the host saw no event of thread {thread_id}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_host_refusal_refuses_thread_start() -> Result<()> {
+    with_stack(a_host_refusal_refuses_thread_start_inner())
+}
+
+async fn a_host_refusal_refuses_thread_start_inner() -> Result<()> {
+    let home = TempDir::new()?;
+    let host = Arc::new(RecordingHost {
+        home: home.path().to_path_buf(),
+        cwd: home.path().canonicalize()?,
+        asked: Mutex::new(Vec::new()),
+        seen: Mutex::new(Vec::new()),
+    });
+    let handle = AppServerHostHandle::new(Arc::clone(&host) as Arc<dyn AppServerHost>);
+    let (processor, mut outgoing, session) = processor(&home, Some(handle)).await?;
+    let _ = reply(&mut outgoing, 1).await;
+    send(
+        &processor,
+        &session,
+        json!({"id": 2, "method": "thread/start", "params": {
+            "ephemeral": true,
+            "serviceName": "refuse",
+        }}),
+    )
+    .await;
+    assert_eq!(
+        reply(&mut outgoing, 2).await,
+        Err("the host refuses this thread".to_string())
+    );
+    Ok(())
+}

@@ -27,6 +27,7 @@ pub(super) struct ListenerTaskContext {
     pub(super) codex_home: PathBuf,
     pub(super) skills_watcher: Arc<SkillsWatcher>,
     pub(super) turn_cost_worker: Option<crate::turn_cost_worker::TurnCostWorkerHandle>,
+    pub(super) host: Option<crate::AppServerHostHandle>,
 }
 
 struct UnloadingState {
@@ -501,6 +502,7 @@ async fn start_listener(
         thread_watch_manager,
         codex_home,
         turn_cost_worker,
+        host,
         ..
     } = listener_task_context;
     let outgoing_for_task = Arc::clone(&outgoing);
@@ -537,6 +539,9 @@ async fn start_listener(
                             break false;
                         }
                     };
+                    if let Some(host) = &host {
+                        host.on_thread_event(conversation_id, &event);
+                    }
 
                     if let Some(worker) = &turn_cost_worker {
                         worker.observe_event(

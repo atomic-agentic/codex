@@ -182,6 +182,7 @@ impl Harness {
             },
             remote_control_handle: None,
             plugin_startup_tasks: None,
+            host: None,
         }));
         Ok(Self {
             processor,

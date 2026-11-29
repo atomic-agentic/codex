@@ -19,6 +19,7 @@ use crate::extensions::thread_extensions;
 use crate::external_agent_migration::ExternalAgentConfigRequestProcessor;
 use crate::external_agent_migration::ExternalAgentConfigRequestProcessorArgs;
 use crate::fs_watch::FsWatchManager;
+use crate::host::host_thread_extensions;
 use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::ConnectionRequestId;
 use crate::outgoing_message::OutgoingMessageSender;
@@ -284,6 +285,8 @@ pub(crate) struct MessageProcessorArgs {
     pub(crate) remote_control_handle: Option<RemoteControlHandle>,
     /// `None` skips startup tasks; otherwise preserve the initial config-loading path.
     pub(crate) plugin_startup_tasks: Option<PluginStartupConfig>,
+    /// What an embedding program decides for the server's threads.
+    pub(crate) host: Option<crate::AppServerHostHandle>,
 }
 
 impl MessageProcessor {
@@ -313,6 +316,7 @@ impl MessageProcessor {
             rpc_transport,
             remote_control_handle,
             plugin_startup_tasks,
+            host,
         } = args;
         // Startup credential reads must not open a browser before initialize selects the policy.
         let gateway_login_control =
@@ -387,28 +391,37 @@ impl MessageProcessor {
                 codex_core::CodexAppsToolsCache::default(),
                 session_source,
                 environment_manager,
-                thread_extensions(
-                    config.as_ref(),
-                    ThreadExtensionDependencies {
-                        sample_responses: Arc::clone(&sample_responses),
-                        event_sink: Arc::clone(&extension_event_sink),
-                        auth_manager: auth_manager.clone(),
-                        state_db: state_db.clone(),
-                        analytics_events_client: analytics_events_client.clone(),
-                        thread_manager: thread_manager.clone(),
-                        goal_service: Arc::clone(&goal_service),
-                        environment_manager: Arc::clone(&environment_manager_for_extensions),
-                        executor_skill_provider: Arc::clone(&executor_skill_provider),
-                        cloud_skill_provider: cloud_skill_provider.clone(),
-                        git_attribution_base_url: config.chatgpt_base_url.clone(),
-                        http_client_factory: config.http_client_factory(),
-                        queue_service: queue_service.clone(),
-                        turn_start_admission: Some(Arc::clone(&turn_start_admission)),
-                    },
-                ),
-                Arc::new(CodexHomeUserInstructionsProvider::new(
-                    config.codex_home.clone(),
-                )),
+                host_thread_extensions(&host, config.as_ref(), &extension_event_sink)
+                    .unwrap_or_else(|| {
+                        thread_extensions(
+                            config.as_ref(),
+                            ThreadExtensionDependencies {
+                                sample_responses: Arc::clone(&sample_responses),
+                                event_sink: Arc::clone(&extension_event_sink),
+                                auth_manager: auth_manager.clone(),
+                                state_db: state_db.clone(),
+                                analytics_events_client: analytics_events_client.clone(),
+                                thread_manager: thread_manager.clone(),
+                                goal_service: Arc::clone(&goal_service),
+                                environment_manager: Arc::clone(
+                                    &environment_manager_for_extensions,
+                                ),
+                                executor_skill_provider: Arc::clone(&executor_skill_provider),
+                                cloud_skill_provider: cloud_skill_provider.clone(),
+                                git_attribution_base_url: config.chatgpt_base_url.clone(),
+                                http_client_factory: config.http_client_factory(),
+                                queue_service: queue_service.clone(),
+                                turn_start_admission: Some(Arc::clone(&turn_start_admission)),
+                            },
+                        )
+                    }),
+                host.as_ref()
+                    .and_then(|host| host.user_instructions())
+                    .unwrap_or_else(|| {
+                        Arc::new(CodexHomeUserInstructionsProvider::new(
+                            config.codex_home.clone(),
+                        ))
+                    }),
                 Some(analytics_events_client.clone()),
                 codex_core::passthrough_image_store(),
                 Arc::clone(&thread_store),
@@ -577,6 +590,7 @@ impl MessageProcessor {
             turn_cost_worker.as_ref().map(TurnCostWorker::handle),
             config_warnings.clone(),
             sample_responses,
+            host.clone(),
         );
         let turn_processor = TurnRequestProcessor::new(
             Arc::clone(&thread_manager),
@@ -589,6 +603,7 @@ impl MessageProcessor {
             thread_watch_manager,
             Arc::clone(&skills_watcher),
             turn_cost_worker.as_ref().map(TurnCostWorker::handle),
+            host,
         );
         if let Some(startup_config) = plugin_startup_tasks {
             let reload_config = match startup_config {
@@ -2073,3 +2088,7 @@ mod thread_lifecycle_tests;
 #[cfg(test)]
 #[path = "message_processor_workspace_routing_tests.rs"]
 mod workspace_routing_tests;
+
+#[cfg(test)]
+#[path = "message_processor_host_tests.rs"]
+mod host_tests;
