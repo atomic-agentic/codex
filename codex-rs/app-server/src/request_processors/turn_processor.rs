@@ -125,6 +125,7 @@ struct ThreadEnvironmentOverride {
 
 struct ThreadSettingsBuildParams {
     method: &'static str,
+    thread_id: ThreadId,
     disabled_plugin_ids: Option<Vec<String>>,
     environment_override: ThreadEnvironmentOverride,
     approval_policy: Option<codex_app_server_protocol::AskForApproval>,
@@ -287,11 +288,17 @@ impl TurnRequestProcessor {
         request_id: &ConnectionRequestId,
         params: TurnSettingsUpdateParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let (_, thread) = self.load_thread(&params.thread_id).await?;
+        let (thread_id, thread) = self.load_thread(&params.thread_id).await?;
         self.ensure_direct_input_allowed(request_id, thread.as_ref())
             .await?;
         let environments =
             resolve_turn_environment_requests(self.thread_manager.as_ref(), params.environments)?;
+        if let Some(host) = &self.host
+            && let Some(requests) = environments.as_ref()
+            && let Some(why) = host.thread_environment_refused(thread_id, None, requests)
+        {
+            return Err(invalid_request(why));
+        }
         let (reply, outcome) = oneshot::channel();
         self.submit_core_op(
             request_id,
@@ -703,6 +710,7 @@ impl TurnRequestProcessor {
                 thread.as_ref(),
                 ThreadSettingsBuildParams {
                     method: "turn/start",
+                    thread_id,
                     disabled_plugin_ids: params.disabled_plugin_ids,
                     environment_override,
                     approval_policy: params.approval_policy,
@@ -869,6 +877,7 @@ impl TurnRequestProcessor {
     ) -> Result<codex_protocol::protocol::ThreadSettingsOverrides, JSONRPCErrorError> {
         let ThreadSettingsBuildParams {
             method,
+            thread_id,
             disabled_plugin_ids,
             environment_override:
                 ThreadEnvironmentOverride {
@@ -891,6 +900,16 @@ impl TurnRequestProcessor {
             return Err(invalid_request(
                 "`permissions` cannot be combined with `sandboxPolicy`",
             ));
+        }
+        if let Some(host) = &self.host
+            && let Some(requests) = environment_requests.as_ref()
+            && let Some(why) = host.thread_environment_refused(
+                thread_id,
+                Some(&requests.legacy_fallback_cwd),
+                &requests.environment_requests,
+            )
+        {
+            return Err(invalid_request(why));
         }
 
         let collaboration_mode =
@@ -1010,7 +1029,7 @@ impl TurnRequestProcessor {
         request_id: &ConnectionRequestId,
         params: ThreadSettingsUpdateParams,
     ) -> Result<ThreadSettingsUpdateResponse, JSONRPCErrorError> {
-        let (_, thread) = self.load_thread(&params.thread_id).await?;
+        let (thread_id, thread) = self.load_thread(&params.thread_id).await?;
         self.ensure_direct_input_allowed(request_id, thread.as_ref())
             .await?;
         let cwd = resolve_request_cwd(params.cwd)?;
@@ -1029,6 +1048,7 @@ impl TurnRequestProcessor {
                 thread.as_ref(),
                 ThreadSettingsBuildParams {
                     method: "thread/settings/update",
+                    thread_id,
                     disabled_plugin_ids: params.disabled_plugin_ids,
                     environment_override,
                     approval_policy: params.approval_policy,

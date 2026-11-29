@@ -123,6 +123,21 @@ pub trait AppServerHost: Send + Sync {
         None
     }
 
+    /// Whether a request that moves the thread `thread_id`'s environments is
+    /// refused, and why: `turn/start`, `thread/settings/update` and
+    /// `turn/settings/update` with a working directory, workspace roots or
+    /// environments. `cwd` is the default environment's working directory
+    /// the request asks for, when it names one, and `environments` what each
+    /// environment would become. `None` lets the request go on.
+    fn thread_environment_refused(
+        &self,
+        _thread_id: ThreadId,
+        _cwd: Option<&codex_utils_absolute_path::AbsolutePathBuf>,
+        _environments: &[codex_protocol::protocol::TurnEnvironmentRequest],
+    ) -> Option<String> {
+        None
+    }
+
     /// The decision a thread's approval takes when a client answers it with
     /// `decision`, for a command, a file change or a command's network
     /// access. The host may narrow it, for example to
