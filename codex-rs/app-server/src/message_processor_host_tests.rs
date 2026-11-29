@@ -40,6 +40,7 @@ struct RecordingHost {
     cwd: PathBuf,
     asked: Mutex<Vec<ThreadStartParams>>,
     seen: Mutex<Vec<ThreadId>>,
+    started: Mutex<Vec<ThreadId>>,
 }
 
 impl AppServerHost for RecordingHost {
@@ -70,6 +71,13 @@ impl AppServerHost for RecordingHost {
 
     fn on_thread_event(&self, thread_id: ThreadId, _event: &Event) {
         self.seen.lock().expect("host record lock").push(thread_id);
+    }
+
+    fn on_thread_started(&self, thread_id: ThreadId, _thread: &Arc<codex_core::CodexThread>) {
+        self.started
+            .lock()
+            .expect("host record lock")
+            .push(thread_id);
     }
 }
 
@@ -222,6 +230,7 @@ async fn a_host_builds_the_thread_config_and_sees_its_events_inner() -> Result<(
         cwd: hosts_cwd.path().canonicalize()?,
         asked: Mutex::new(Vec::new()),
         seen: Mutex::new(Vec::new()),
+        started: Mutex::new(Vec::new()),
     });
     let handle = AppServerHostHandle::new(Arc::clone(&host) as Arc<dyn AppServerHost>);
     let (processor, mut outgoing, session) = processor(&home, Some(handle)).await?;
@@ -249,8 +258,13 @@ async fn a_host_builds_the_thread_config_and_sees_its_events_inner() -> Result<(
     let asked = host.asked.lock().expect("host record lock").clone();
     assert_eq!(asked.len(), 1);
     assert_eq!(asked[0].service_name.as_deref(), Some("atom"));
-    // The host sees the thread's events in-process.
+    // The host is handed the thread before the request is answered.
     let thread_id = ThreadId::from_string(&started.thread.id)?;
+    assert_eq!(
+        host.started.lock().expect("host record lock").clone(),
+        vec![thread_id]
+    );
+    // The host sees the thread's events in-process.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while !host
         .seen
@@ -279,6 +293,7 @@ async fn a_host_refusal_refuses_thread_start_inner() -> Result<()> {
         cwd: home.path().canonicalize()?,
         asked: Mutex::new(Vec::new()),
         seen: Mutex::new(Vec::new()),
+        started: Mutex::new(Vec::new()),
     });
     let handle = AppServerHostHandle::new(Arc::clone(&host) as Arc<dyn AppServerHost>);
     let (processor, mut outgoing, session) = processor(&home, Some(handle)).await?;

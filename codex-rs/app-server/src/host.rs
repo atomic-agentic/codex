@@ -11,6 +11,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use codex_app_server_protocol::ThreadStartParams;
+use codex_core::CodexThread;
 use codex_core::config::Config;
 use codex_exec_server::EnvironmentManager;
 use codex_extension_api::ExtensionEventSink;
@@ -70,6 +71,19 @@ pub trait AppServerHost: Send + Sync {
     /// translates it for its clients. Keep it cheap: it runs on the thread's
     /// event loop.
     fn on_thread_event(&self, _thread_id: ThreadId, _event: &Event) {}
+
+    /// Sees each thread `thread/start` starts, before the request is answered,
+    /// so the host can interrupt it or shut it down itself, as it could a
+    /// thread it started without the server.
+    fn on_thread_started(&self, _thread_id: ThreadId, _thread: &Arc<CodexThread>) {}
+
+    /// Whether the server installs its own process-wide tracing subscriber
+    /// (its standard-error log, its log database and its feedback buffer)
+    /// when the process has none. A host that keeps its own logging answers
+    /// no, and then the server writes no log of its own.
+    fn installs_tracing(&self) -> bool {
+        true
+    }
 }
 
 /// An [`AppServerHost`] as [`crate::AppServerRuntimeOptions`] holds it: two

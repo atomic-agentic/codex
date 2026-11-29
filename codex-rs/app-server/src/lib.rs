@@ -786,20 +786,32 @@ pub async fn run_main_with_transport_options(
     );
     let feedback_layer = feedback.logger_layer();
     let feedback_metadata_layer = feedback.metadata_layer();
+    let installs_tracing = host.as_ref().is_none_or(|host| host.installs_tracing());
     let log_db = state_db
         .clone()
+        .filter(|_| installs_tracing)
         .map(|state_db| log_db::start(state_db, log_write_warning.clone()));
     let log_db_layer = log_db
         .clone()
         .map(|layer| layer.with_filter(log_db::default_filter()));
     let (otel_layers, otel_logger_reload_handle) = otel_reloader::layers(otel.as_ref());
-    let _ = tracing_subscriber::registry()
-        .with(stderr_fmt)
-        .with(feedback_layer)
-        .with(feedback_metadata_layer)
-        .with(log_db_layer)
-        .with(otel_layers)
-        .try_init();
+    if installs_tracing {
+        let _ = tracing_subscriber::registry()
+            .with(stderr_fmt)
+            .with(feedback_layer)
+            .with(feedback_metadata_layer)
+            .with(log_db_layer)
+            .with(otel_layers)
+            .try_init();
+    } else {
+        drop((
+            stderr_fmt,
+            feedback_layer,
+            feedback_metadata_layer,
+            log_db_layer,
+            otel_layers,
+        ));
+    }
     if let Some(error) = state_db.as_ref().and_then(|db| db.diagnostic_logs_error()) {
         tracing::warn!(
             event.name = "diagnostic_database_unavailable",
