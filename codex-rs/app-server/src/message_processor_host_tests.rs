@@ -313,3 +313,224 @@ async fn a_host_refusal_refuses_thread_start_inner() -> Result<()> {
     );
     Ok(())
 }
+
+/// A host that builds every thread's configuration as [`RecordingHost`]
+/// does, refuses every request that moves a thread's environments and
+/// every fork or reload, and keeps each thread it is handed.
+struct RefusingHost {
+    home: PathBuf,
+    cwd: PathBuf,
+    moves: Mutex<Vec<(ThreadId, Option<PathBuf>, usize)>>,
+    reloads: Mutex<Vec<Option<ThreadId>>>,
+    threads: Mutex<Vec<Arc<codex_core::CodexThread>>>,
+}
+
+impl AppServerHost for RefusingHost {
+    fn thread_config<'a>(
+        &'a self,
+        _params: &'a ThreadStartParams,
+    ) -> BoxFuture<'a, Option<Result<Config, String>>> {
+        Box::pin(async move {
+            let config = ConfigBuilder::default()
+                .codex_home(self.home.clone())
+                .fallback_cwd(Some(self.cwd.clone()))
+                .build()
+                .await
+                .map_err(|err| err.to_string());
+            Some(config.map(|mut config| {
+                config.ephemeral = true;
+                config
+            }))
+        })
+    }
+
+    fn on_thread_started(&self, _thread_id: ThreadId, thread: &Arc<codex_core::CodexThread>) {
+        self.threads
+            .lock()
+            .expect("host record lock")
+            .push(Arc::clone(thread));
+    }
+
+    fn thread_environment_refused(
+        &self,
+        thread_id: ThreadId,
+        cwd: Option<&codex_utils_absolute_path::AbsolutePathBuf>,
+        environments: &[codex_protocol::protocol::TurnEnvironmentRequest],
+    ) -> Option<String> {
+        self.moves.lock().expect("host record lock").push((
+            thread_id,
+            cwd.map(|cwd| cwd.to_path_buf()),
+            environments.len(),
+        ));
+        Some("the host keeps this thread where it is".to_string())
+    }
+
+    fn thread_reload_refused(&self, thread_id: Option<ThreadId>) -> Option<String> {
+        self.reloads
+            .lock()
+            .expect("host record lock")
+            .push(thread_id);
+        Some("the host loads no thread again".to_string())
+    }
+}
+
+fn refusing_host(home: &TempDir, cwd: &TempDir) -> Result<Arc<RefusingHost>> {
+    Ok(Arc::new(RefusingHost {
+        home: home.path().to_path_buf(),
+        cwd: cwd.path().canonicalize()?,
+        moves: Mutex::new(Vec::new()),
+        reloads: Mutex::new(Vec::new()),
+        threads: Mutex::new(Vec::new()),
+    }))
+}
+
+#[test]
+fn a_host_refuses_a_request_that_moves_a_threads_environments() -> Result<()> {
+    with_stack(a_host_refuses_a_request_that_moves_a_threads_environments_inner())
+}
+
+async fn a_host_refuses_a_request_that_moves_a_threads_environments_inner() -> Result<()> {
+    let home = TempDir::new()?;
+    let hosts_cwd = TempDir::new()?;
+    let elsewhere = TempDir::new()?;
+    let host = refusing_host(&home, &hosts_cwd)?;
+    let handle = AppServerHostHandle::new(Arc::clone(&host) as Arc<dyn AppServerHost>);
+    let (processor, mut outgoing, session) = processor(&home, Some(handle)).await?;
+    let _ = reply(&mut outgoing, 1).await;
+    send(
+        &processor,
+        &session,
+        json!({"id": 2, "method": "thread/start", "params": { "ephemeral": true }}),
+    )
+    .await;
+    let started: ThreadStartResponse = serde_json::from_value(
+        reply(&mut outgoing, 2)
+            .await
+            .expect("thread/start succeeds"),
+    )?;
+    let thread_id = ThreadId::from_string(&started.thread.id)?;
+    let elsewhere = elsewhere.path().canonicalize()?;
+    let requests = [
+        json!({"id": 3, "method": "turn/start", "params": {
+            "threadId": started.thread.id,
+            "input": [{"type": "text", "text": "hello"}],
+            "cwd": elsewhere,
+        }}),
+        json!({"id": 4, "method": "thread/settings/update", "params": {
+            "threadId": started.thread.id,
+            "cwd": elsewhere,
+        }}),
+        json!({"id": 5, "method": "turn/settings/update", "params": {
+            "threadId": started.thread.id,
+            "turnId": "no-turn",
+            "environments": [{"environmentId": "local", "cwd": elsewhere}],
+        }}),
+    ];
+    for (n, request) in requests.into_iter().enumerate() {
+        let id = 3 + n as i64;
+        send(&processor, &session, request).await;
+        assert_eq!(
+            reply(&mut outgoing, id).await,
+            Err("the host keeps this thread where it is".to_string()),
+            "request {id}"
+        );
+    }
+    // Each was asked of the host, the first two with the directory asked
+    // for and the last with its environments.
+    let moves = host.moves.lock().expect("host record lock").clone();
+    assert_eq!(
+        moves,
+        vec![
+            (thread_id, Some(elsewhere.clone()), 1),
+            (thread_id, Some(elsewhere.clone()), 1),
+            (thread_id, None, 1),
+        ]
+    );
+    // And nothing was applied: the thread works where it started, and no
+    // turn began.
+    let thread = host.threads.lock().expect("host record lock")[0].clone();
+    let snapshot = thread.config_snapshot().await;
+    let hosts_cwd = hosts_cwd.path().canonicalize()?;
+    assert_eq!(snapshot.cwd().as_path(), hosts_cwd.as_path());
+    let environments = snapshot.environment_selections();
+    assert!(
+        environments.iter().all(|selection| selection
+            .cwd
+            .to_abs_path()
+            .is_ok_and(|cwd| cwd.as_path() == hosts_cwd.as_path())),
+        "an environment moved: {environments:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_host_refuses_a_reload_of_a_thread_that_is_not_running() -> Result<()> {
+    with_stack(a_host_refuses_a_reload_of_a_thread_that_is_not_running_inner())
+}
+
+async fn a_host_refuses_a_reload_of_a_thread_that_is_not_running_inner() -> Result<()> {
+    let home = TempDir::new()?;
+    let hosts_cwd = TempDir::new()?;
+    let host = refusing_host(&home, &hosts_cwd)?;
+    let handle = AppServerHostHandle::new(Arc::clone(&host) as Arc<dyn AppServerHost>);
+    let (processor, mut outgoing, session) = processor(&home, Some(handle)).await?;
+    let _ = reply(&mut outgoing, 1).await;
+    send(
+        &processor,
+        &session,
+        json!({"id": 2, "method": "thread/start", "params": { "ephemeral": true }}),
+    )
+    .await;
+    let started: ThreadStartResponse = serde_json::from_value(
+        reply(&mut outgoing, 2)
+            .await
+            .expect("thread/start succeeds"),
+    )?;
+    // A running thread would only be followed, so the host is not asked
+    // (this one, ephemeral, Codex itself does not resume).
+    send(
+        &processor,
+        &session,
+        json!({"id": 3, "method": "thread/resume", "params": { "threadId": started.thread.id }}),
+    )
+    .await;
+    let followed = reply(&mut outgoing, 3).await;
+    assert_ne!(
+        followed,
+        Err("the host loads no thread again".to_string()),
+        "a running thread was refused as a reload"
+    );
+    assert_eq!(
+        host.reloads.lock().expect("host record lock").clone(),
+        vec![]
+    );
+    // One that is not running is refused before anything is read or loaded.
+    let gone = ThreadId::new();
+    send(
+        &processor,
+        &session,
+        json!({"id": 4, "method": "thread/resume", "params": { "threadId": gone.to_string() }}),
+    )
+    .await;
+    assert_eq!(
+        reply(&mut outgoing, 4).await,
+        Err("the host loads no thread again".to_string())
+    );
+    assert_eq!(
+        host.reloads.lock().expect("host record lock").clone(),
+        vec![Some(gone)]
+    );
+    send(
+        &processor,
+        &session,
+        json!({"id": 5, "method": "thread/loaded/list", "params": {}}),
+    )
+    .await;
+    let loaded = reply(&mut outgoing, 5).await.expect("loaded threads");
+    assert_eq!(
+        loaded["data"],
+        json!([started.thread.id]),
+        "nothing was loaded"
+    );
+    Ok(())
+}

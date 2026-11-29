@@ -4017,6 +4017,19 @@ impl ThreadRequestProcessor {
                 "`permissions` cannot be combined with `sandbox`",
             ));
         }
+        // A thread that is not running would be loaded again on a
+        // configuration the host did not build: the host decides whether it
+        // is. One that is running is only followed.
+        if let Some(host) = &self.host {
+            let thread_id = ThreadId::from_string(&params.thread_id).ok();
+            let running = match thread_id {
+                Some(thread_id) => self.thread_manager.get_thread(thread_id).await.is_ok(),
+                None => false,
+            };
+            if !running && let Some(why) = host.thread_reload_refused(thread_id) {
+                return Err(invalid_request(why));
+            }
+        }
         let redact_resume_payloads =
             should_redact_thread_resume_payloads(app_server_client_name.as_deref());
 
@@ -4057,15 +4070,6 @@ impl ThreadRequestProcessor {
                 None
             }
         };
-
-        // The thread is not running: a host decides whether it is loaded
-        // again, on a configuration the host did not build.
-        if let Some(host) = &self.host
-            && let Some(why) =
-                host.thread_reload_refused(ThreadId::from_string(&params.thread_id).ok())
-        {
-            return Err(invalid_request(why));
-        }
 
         let ThreadResumeParams {
             thread_id,
