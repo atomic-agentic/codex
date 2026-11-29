@@ -663,6 +663,7 @@ mod thread_processor_behavior_tests {
             location: None,
             credential_file: None,
             include_internal_metadata: false,
+            reject_redirects: false,
         };
         let config_manager = ConfigManager::new(
             temp_dir.path().to_path_buf(),

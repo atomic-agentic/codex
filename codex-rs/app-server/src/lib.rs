@@ -128,6 +128,7 @@ mod filters;
 mod fs_watch;
 mod fuzzy_file_search;
 mod gateway_oauth_notifications;
+mod host;
 mod image_url;
 pub mod in_process;
 mod log_write_warning;
@@ -161,6 +162,8 @@ pub use crate::code_mode_host::AppServerCodeModeHostArgs;
 pub use crate::code_mode_host::CodeModeHostTransport;
 pub use crate::error_code::INPUT_TOO_LARGE_ERROR_CODE;
 pub use crate::error_code::INVALID_PARAMS_ERROR_CODE;
+pub use crate::host::AppServerHost;
+pub use crate::host::AppServerHostHandle;
 pub use crate::transport::AppServerTransport;
 pub use crate::transport::RemoteControlStartupMode;
 pub use crate::transport::app_server_control_socket_path;
@@ -493,6 +496,9 @@ pub struct AppServerRuntimeOptions {
     pub remote_control_startup_mode: RemoteControlStartupMode,
     pub install_shutdown_signal_handler: bool,
     pub managed_daemon: bool,
+    /// A program that embeds the server and decides some of what the server
+    /// would otherwise decide for its threads (see [`AppServerHost`]).
+    pub host: Option<AppServerHostHandle>,
 }
 
 impl Default for AppServerRuntimeOptions {
@@ -504,6 +510,7 @@ impl Default for AppServerRuntimeOptions {
             remote_control_startup_mode: RemoteControlStartupMode::ResolvePersisted,
             install_shutdown_signal_handler: true,
             managed_daemon: false,
+            host: None,
         }
     }
 }
@@ -556,8 +563,16 @@ pub async fn run_main_with_transport_options(
             format!("error parsing -c overrides: {e}"),
         )
     })?;
-    let codex_home = find_codex_home()?;
-    let startup_cwd = std::env::current_dir().ok();
+    let host = runtime_options.host.clone();
+    let host_config = host.as_ref().and_then(|host| host.config());
+    let codex_home = match &host_config {
+        Some(config) => config.codex_home.clone(),
+        None => find_codex_home()?,
+    };
+    let startup_cwd = match &host_config {
+        Some(config) => Some(config.cwd.to_path_buf()),
+        None => std::env::current_dir().ok(),
+    };
     let local_runtime_paths = ExecServerRuntimeOptions::from_optional_paths(
         arg0_paths.codex_self_exe.clone(),
         arg0_paths.codex_linux_sandbox_exe.clone(),
@@ -572,12 +587,18 @@ pub async fn run_main_with_transport_options(
         arg0_paths.clone(),
         Arc::new(NoopThreadConfigLoader),
     );
-    let startup = config_manager
-        .load_managed_startup_config(startup_cwd.clone())
-        .await?;
     let mut config_warnings = Vec::new();
     let mut plugin_startup_config = PluginStartupConfig::Current;
-    let config = match startup.config {
+    let startup_config = match host_config {
+        Some(config) => Ok(config),
+        None => {
+            config_manager
+                .load_managed_startup_config(startup_cwd.clone())
+                .await?
+                .config
+        }
+    };
+    let config = match startup_config {
         Ok(config) => config,
         Err(err) if is_unsupported_untrusted_approval_policy_error(&err) => {
             return Err(err);
@@ -600,10 +621,12 @@ pub async fn run_main_with_transport_options(
     };
     config.validate_windows_mxc_requirement()?;
     config.auth_config().validate()?;
-    let auth_manager =
-        AuthManager::shared_from_config(&config, /*enable_codex_api_key_env*/ false)
+    let auth_manager = match host.as_ref().and_then(|host| host.auth_manager()) {
+        Some(auth_manager) => auth_manager,
+        None => AuthManager::shared_from_config(&config, /*enable_codex_api_key_env*/ false)
             .await
-            .map_err(std::io::Error::other)?;
+            .map_err(std::io::Error::other)?,
+    };
     config_manager.update_managed_config_loader(auth_manager.clone(), &config);
     config_manager
         .sync_default_client_residency_requirement()
@@ -636,19 +659,22 @@ pub async fn run_main_with_transport_options(
     let environment_http_client_factory = config
         .http_client_factory()
         .with_network_policy(config.application_network_policy.clone());
-    let environment_manager = if ignore_user_config {
-        EnvironmentManager::from_env(Some(local_runtime_paths), environment_http_client_factory)
+    let environment_manager = match host.as_ref().and_then(|host| host.environment_manager()) {
+        Some(environment_manager) => environment_manager,
+        None => if ignore_user_config {
+            EnvironmentManager::from_env(Some(local_runtime_paths), environment_http_client_factory)
+                .await
+        } else {
+            EnvironmentManager::from_codex_home(
+                codex_home.clone(),
+                Some(local_runtime_paths),
+                environment_http_client_factory,
+            )
             .await
-    } else {
-        EnvironmentManager::from_codex_home(
-            codex_home.clone(),
-            Some(local_runtime_paths),
-            environment_http_client_factory,
-        )
-        .await
-    }
-    .map(Arc::new)
-    .map_err(std::io::Error::other)?;
+        }
+        .map(Arc::new)
+        .map_err(std::io::Error::other)?,
+    };
 
     let otel = codex_core::otel_init::build_provider(
         &config,
@@ -1056,6 +1082,7 @@ pub async fn run_main_with_transport_options(
                 PluginStartupTasks::Start
             )
             .then_some(plugin_startup_config),
+            host,
         });
         processor.remote_control_processor.daemon_settings_file = daemon_settings_file;
         let processor = Arc::new(processor);
