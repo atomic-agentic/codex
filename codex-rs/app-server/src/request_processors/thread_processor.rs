@@ -1274,7 +1274,10 @@ impl ThreadRequestProcessor {
         request_context: RequestContext,
     ) -> Result<(), JSONRPCErrorError> {
         // A host that embeds the server may build this thread's configuration
-        // itself; the request's own settings then shape nothing.
+        // itself. The request's configuration settings (model, cwd, sandbox,
+        // permissions, instructions and `config` overrides) then shape
+        // nothing; its dynamic tools, environments, capability roots and
+        // client MCP extensions still apply.
         let host_config = match &self.host {
             Some(host) => match host.thread_config(&params).await {
                 Some(Ok(config)) => Some(config),
@@ -1701,6 +1704,9 @@ impl ThreadRequestProcessor {
                 });
             }
         };
+        if let Some(host) = &listener_task_context.host {
+            host.on_thread_started(thread_id, &thread);
+        }
         let session_telemetry = thread.session_telemetry();
         session_telemetry.record_startup_phase(
             "thread_start_create_thread",
