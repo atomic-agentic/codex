@@ -211,3 +211,119 @@ pub(crate) fn host_thread_extensions(
     host.as_ref()?
         .thread_extensions(config, Arc::clone(event_sink))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pretty_assertions::assert_eq;
+    use serde_json::json;
+
+    /// A host that refuses every command approval, cancels every file
+    /// change and narrows a client's session approval to a refusal.
+    struct Deciding;
+
+    impl AppServerHost for Deciding {
+        fn decide_approval(
+            &self,
+            _thread_id: ThreadId,
+            approval: ThreadApproval<'_>,
+        ) -> Option<ReviewDecision> {
+            Some(match approval {
+                ThreadApproval::Command(_) => ReviewDecision::denied("no"),
+                ThreadApproval::FileChange(_) => ReviewDecision::Abort,
+            })
+        }
+
+        fn client_decision(
+            &self,
+            _thread_id: ThreadId,
+            decision: ReviewDecision,
+        ) -> ReviewDecision {
+            match decision {
+                ReviewDecision::ApprovedForSession => ReviewDecision::denied("once only"),
+                decision => decision,
+            }
+        }
+    }
+
+    fn command(approval_id: Option<&str>) -> EventMsg {
+        EventMsg::ExecApprovalRequest(
+            serde_json::from_value(json!({
+                "call_id": "call", "approval_id": approval_id, "turn_id": "turn",
+                "started_at_ms": 0, "command": ["touch", "a"], "cwd": "/w", "parsed_cmd": [],
+            }))
+            .expect("an approval request"),
+        )
+    }
+
+    fn change() -> EventMsg {
+        EventMsg::ApplyPatchApprovalRequest(
+            serde_json::from_value(json!({
+                "call_id": "call", "turn_id": "turn", "started_at_ms": 0, "changes": {},
+            }))
+            .expect("an approval request"),
+        )
+    }
+
+    #[test]
+    fn a_host_decides_its_threads_approvals_before_any_client() {
+        let host = AppServerHostHandle::new(Arc::new(Deciding));
+        let thread = ThreadId::new();
+        match host_approval(&host, thread, &command(None)) {
+            Some(Op::ExecApproval {
+                id,
+                turn_id,
+                decision,
+            }) => {
+                assert_eq!(id, "call");
+                assert_eq!(turn_id.as_deref(), Some("turn"));
+                assert_eq!(decision, ReviewDecision::denied("no"));
+            }
+            other => panic!("{other:?}"),
+        }
+        match host_approval(&host, thread, &command(Some("sub"))) {
+            Some(Op::ExecApproval { id, .. }) => assert_eq!(id, "sub"),
+            other => panic!("{other:?}"),
+        }
+        match host_approval(&host, thread, &change()) {
+            Some(Op::CancelPatchApproval { id, turn_id }) => {
+                assert_eq!((id.as_str(), turn_id.as_str()), ("call", "turn"));
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(host_approval(&host, thread, &EventMsg::ShutdownComplete).is_none());
+    }
+
+    #[test]
+    fn without_a_decision_of_the_hosts_clients_are_asked() {
+        struct Default;
+        impl AppServerHost for Default {}
+        let host = AppServerHostHandle::new(Arc::new(Default));
+        let thread = ThreadId::new();
+        assert!(host_approval(&host, thread, &command(None)).is_none());
+        assert!(host_approval(&host, thread, &change()).is_none());
+        assert_eq!(
+            host_client_decision(Some(&(host, thread)), ReviewDecision::ApprovedForSession),
+            ReviewDecision::ApprovedForSession
+        );
+        assert_eq!(
+            host_client_decision(None, ReviewDecision::ApprovedForSession),
+            ReviewDecision::ApprovedForSession
+        );
+    }
+
+    #[test]
+    fn a_host_narrows_a_clients_decision() {
+        let host = AppServerHostHandle::new(Arc::new(Deciding));
+        let thread = ThreadId::new();
+        let pair = (host, thread);
+        assert_eq!(
+            host_client_decision(Some(&pair), ReviewDecision::ApprovedForSession),
+            ReviewDecision::denied("once only")
+        );
+        assert_eq!(
+            host_client_decision(Some(&pair), ReviewDecision::Approved),
+            ReviewDecision::Approved
+        );
+    }
+}
