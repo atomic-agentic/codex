@@ -4058,6 +4058,15 @@ impl ThreadRequestProcessor {
             }
         };
 
+        // The thread is not running: a host decides whether it is loaded
+        // again, on a configuration the host did not build.
+        if let Some(host) = &self.host
+            && let Some(why) =
+                host.thread_reload_refused(ThreadId::from_string(&params.thread_id).ok())
+        {
+            return Err(invalid_request(why));
+        }
+
         let ThreadResumeParams {
             thread_id,
             history,
@@ -5341,6 +5350,14 @@ impl ThreadRequestProcessor {
             return Err(invalid_request(
                 "`experimentalDisablePredictionMcp` requires `experimentalPredictionMode: true`",
             ));
+        }
+        // A fork's configuration comes from its parent or the server's files,
+        // never the host's: a host decides whether it is made.
+        if let Some(host) = &self.host
+            && let Some(why) =
+                host.thread_reload_refused(ThreadId::from_string(&params.thread_id).ok())
+        {
+            return Err(invalid_request(why));
         }
         let has_config_overrides = params.model.is_some()
             || params.model_provider.is_some()
