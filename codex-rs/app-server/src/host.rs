@@ -19,8 +19,23 @@ use codex_extension_api::ExtensionRegistry;
 use codex_extension_api::UserInstructionsProvider;
 use codex_login::AuthManager;
 use codex_protocol::ThreadId;
+use codex_protocol::approvals::ApplyPatchApprovalRequestEvent;
 use codex_protocol::protocol::Event;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::ExecApprovalRequestEvent;
+use codex_protocol::protocol::Op;
+use codex_protocol::protocol::ReviewDecision;
 use futures::future::BoxFuture;
+
+/// An approval one of the server's threads waits on, as its host sees it
+/// before any client is asked.
+#[derive(Clone, Copy, Debug)]
+pub enum ThreadApproval<'a> {
+    /// A command, or the network access a command needs.
+    Command(&'a ExecApprovalRequestEvent),
+    /// A file change.
+    FileChange(&'a ApplyPatchApprovalRequestEvent),
+}
 
 /// Decisions an embedding host makes for the app-server's threads.
 pub trait AppServerHost: Send + Sync {
@@ -84,6 +99,28 @@ pub trait AppServerHost: Send + Sync {
     fn installs_tracing(&self) -> bool {
         true
     }
+
+    /// Decides an approval a thread waits on before any client is asked.
+    /// `Some` answers it with that decision, and no client is asked; `None`
+    /// asks the thread's clients, as without a host. It runs on the thread's
+    /// event loop, after [`AppServerHost::on_thread_event`] has seen every
+    /// earlier event of the thread.
+    fn decide_approval(
+        &self,
+        _thread_id: ThreadId,
+        _approval: ThreadApproval<'_>,
+    ) -> Option<ReviewDecision> {
+        None
+    }
+
+    /// The decision a thread's approval takes when a client answers it with
+    /// `decision`, for a command, a file change or a command's network
+    /// access. The host may narrow it, for example to
+    /// [`ReviewDecision::Denied`]; what it returns is what the thread is
+    /// told.
+    fn client_decision(&self, _thread_id: ThreadId, decision: ReviewDecision) -> ReviewDecision {
+        decision
+    }
 }
 
 /// An [`AppServerHost`] as [`crate::AppServerRuntimeOptions`] holds it: two
@@ -116,6 +153,52 @@ impl std::ops::Deref for AppServerHostHandle {
 
     fn deref(&self) -> &Self::Target {
         self.0.as_ref()
+    }
+}
+
+/// What the thread is told when the host decides the approval `msg` asks
+/// for itself (see [`AppServerHost::decide_approval`]); `None` when `msg`
+/// asks for none or the host leaves it to the thread's clients.
+pub(crate) fn host_approval(
+    host: &AppServerHostHandle,
+    thread_id: ThreadId,
+    msg: &EventMsg,
+) -> Option<Op> {
+    match msg {
+        EventMsg::ExecApprovalRequest(event) => {
+            let decision = host.decide_approval(thread_id, ThreadApproval::Command(event))?;
+            Some(Op::ExecApproval {
+                id: event.effective_approval_id(),
+                turn_id: Some(event.turn_id.clone()),
+                decision,
+            })
+        }
+        EventMsg::ApplyPatchApprovalRequest(event) => {
+            let decision = host.decide_approval(thread_id, ThreadApproval::FileChange(event))?;
+            Some(match decision {
+                ReviewDecision::Abort => Op::CancelPatchApproval {
+                    id: event.call_id.clone(),
+                    turn_id: event.turn_id.clone(),
+                },
+                decision => Op::PatchApproval {
+                    id: event.call_id.clone(),
+                    decision,
+                },
+            })
+        }
+        _ => None,
+    }
+}
+
+/// The decision a thread's approval takes when a client answers `decision`
+/// (see [`AppServerHost::client_decision`]).
+pub(crate) fn host_client_decision(
+    host: Option<&(AppServerHostHandle, ThreadId)>,
+    decision: ReviewDecision,
+) -> ReviewDecision {
+    match host {
+        Some((host, thread_id)) => host.client_decision(*thread_id, decision),
+        None => decision,
     }
 }
 
