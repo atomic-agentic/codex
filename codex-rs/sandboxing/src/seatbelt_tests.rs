@@ -532,6 +532,107 @@ fn explicit_unreadable_paths_are_excluded_from_full_disk_read_and_write_access()
 }
 
 #[test]
+fn a_writable_root_inside_an_unreadable_root_can_be_looked_up_but_its_siblings_stay_unreadable() {
+    let temp_dir = TempDir::new().expect("temp dir");
+    let root = temp_dir.path().canonicalize().expect("canonical temp dir");
+    let denied = root.join("denied");
+    let home = denied.join("project/run/attempt/home");
+    let sibling = denied.join("project/run/other");
+    for path in [&home, &sibling] {
+        fs::create_dir_all(path).expect("create fixture directory");
+    }
+    fs::write(sibling.join("secret"), "secret").expect("sibling's file");
+    let mut policy = restricted_write_policy(&[&home]);
+    policy.entries.push(FileSystemSandboxEntry::new(
+        AbsolutePathBuf::from_absolute_path(&denied)
+            .expect("absolute denied path")
+            .into(),
+        FileSystemAccessMode::Deny,
+    ));
+    let args = create_seatbelt_command_args(CreateSeatbeltCommandArgsParams {
+        command: vec![
+            "/bin/sh".to_string(),
+            "-euc".to_string(),
+            r#"
+home=$1 denied=$2 sibling=$3
+denied() {
+    if "$@" > /dev/null 2>&1; then
+        echo "unexpectedly allowed: $*" >&2
+        exit 1
+    fi
+}
+/bin/mkdir -p "$home/.cache"
+echo cached > "$home/.cache/x"
+test "$(/bin/realpath "$home")" = "$home"
+denied /bin/ls "$denied"
+denied /bin/ls "$denied/project/run"
+denied /bin/ls "$sibling"
+denied /bin/cat "$sibling/secret"
+denied /usr/bin/touch "$denied/project/run/planted"
+"#
+            .to_string(),
+            "sh".to_string(),
+            home.display().to_string(),
+            denied.display().to_string(),
+            sibling.display().to_string(),
+        ],
+        file_system_sandbox_policy: &policy,
+        network_sandbox_policy: NetworkSandboxPolicy::Restricted,
+        sandbox_policy_cwd: &home,
+        enforce_managed_network: false,
+        managed_network: None,
+        environment_id: None,
+        network: None,
+        extra_allow_unix_sockets: &[],
+    })
+    .expect("generate full Seatbelt policy");
+    let policy_text = seatbelt_policy_arg(&args);
+    for ancestor in [
+        denied.clone(),
+        denied.join("project"),
+        denied.join("project/run"),
+        denied.join("project/run/attempt"),
+    ] {
+        let definition = args
+            .iter()
+            .find(|arg| {
+                arg.starts_with("-DTRAVERSABLE_ANCESTOR_")
+                    && arg.ends_with(&format!("={}", ancestor.display()))
+            })
+            .unwrap_or_else(|| panic!("no metadata grant for {}: {args:#?}", ancestor.display()));
+        let key = definition
+            .trim_start_matches("-D")
+            .split('=')
+            .next()
+            .expect("a parameter name");
+        assert!(
+            policy_text.contains(&format!(
+                "(allow file-read-metadata (literal (param \"{key}\")))"
+            )),
+            "{policy_text}"
+        );
+    }
+    assert!(
+        !args
+            .iter()
+            .any(|arg| arg.starts_with("-DTRAVERSABLE_ANCESTOR_")
+                && (arg.ends_with(&format!("={}", root.display()))
+                    || arg.ends_with(&format!("={}", home.display())))),
+        "only the directories inside the unreadable root are granted: {args:#?}"
+    );
+    let output = Command::new(MACOS_PATH_TO_SEATBELT_EXECUTABLE)
+        .args(args)
+        .output()
+        .expect("execute generated policy");
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(
+        fs::read_to_string(home.join(".cache/x")).expect("written in the home"),
+        "cached\n"
+    );
+    assert!(!denied.join("project/run/planted").exists());
+}
+
+#[test]
 fn global_literal_basename_denies_survive_directory_moves() {
     for name in [".env", "credentials", "secret+file.txt"] {
         let temp_dir = TempDir::new().expect("temp dir");

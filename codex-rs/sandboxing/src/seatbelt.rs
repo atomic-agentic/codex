@@ -887,6 +887,39 @@ pub(crate) fn create_seatbelt_command_args_with_profile(
         .enumerate()
         .map(|(index, path)| (format!("PROTECTED_ANCESTOR_{index}"), path.into_path_buf()))
         .collect();
+    // An unreadable root is left out of what may be read, so not even its
+    // metadata can be read: a writable root inside one cannot be looked up
+    // from `/` (`mkdir -p`, `realpath`). The directories from the unreadable
+    // root down to the writable root's parent give their metadata alone;
+    // what is in them stays unreadable.
+    let mut traversable_ancestors = BTreeSet::new();
+    for writable_root in &resolved_filesystem_permissions.writable_roots {
+        let root = normalize_path_for_sandbox(writable_root.root.as_path())
+            .unwrap_or_else(|| writable_root.root.clone());
+        for unreadable in &resolved_filesystem_permissions.unreadable_roots {
+            let unreadable = normalize_path_for_sandbox(unreadable.as_path())
+                .unwrap_or_else(|| unreadable.clone());
+            if root == unreadable || !root.as_path().starts_with(unreadable.as_path()) {
+                continue;
+            }
+            for ancestor in root.ancestors().skip(/*n*/ 1) {
+                if !ancestor.as_path().starts_with(unreadable.as_path()) {
+                    break;
+                }
+                traversable_ancestors.insert(ancestor);
+            }
+        }
+    }
+    let traversable_ancestor_params: Vec<(String, PathBuf)> = traversable_ancestors
+        .into_iter()
+        .enumerate()
+        .map(|(index, path)| {
+            (
+                format!("TRAVERSABLE_ANCESTOR_{index}"),
+                path.into_path_buf(),
+            )
+        })
+        .collect();
     let (file_write_policy, file_write_dir_params) =
         if resolved_filesystem_permissions.has_full_disk_write_access {
             if resolved_filesystem_permissions.unreadable_roots.is_empty() {
@@ -1008,6 +1041,11 @@ pub(crate) fn create_seatbelt_command_args_with_profile(
             .map_err(|error| SeatbeltPreparationError::FileSystem(error.to_string()))?;
         policy_sections.push(daemon::protection_policy(&directory)?);
     }
+    policy_sections.extend(
+        traversable_ancestor_params
+            .iter()
+            .map(|(key, _)| format!("(allow file-read-metadata (literal (param \"{key}\")))")),
+    );
     policy_sections.push("(deny mach-lookup (xpc-service-name-prefix \"\"))".to_string());
     policy_sections.push(deny_read_policy);
     // Renaming an allowed ancestor relocates its protected descendants past
@@ -1041,6 +1079,7 @@ pub(crate) fn create_seatbelt_command_args_with_profile(
         file_read_dir_params,
         file_write_dir_params,
         protected_ancestor_params,
+        traversable_ancestor_params,
         unix_socket_dir_params(&proxy),
     ]
     .concat();
