@@ -123,6 +123,10 @@ async fn reload_mcp_config_with_policy(
         }
         if pass == 2 {
             for thread_id in thread_manager.list_thread_ids().await {
+                // A thread whose configuration its host keeps is left as it is.
+                if config_manager.thread_refresh_refused(thread_id) {
+                    continue;
+                }
                 if let Ok(thread) = thread_manager.get_thread(thread_id).await
                     && !completed.iter().any(|done| Arc::ptr_eq(done, &thread))
                 {
@@ -486,6 +490,98 @@ enabled = false
                 .mcp_servers
                 .get()
                 .contains_key("refreshed")
+        );
+        Ok(())
+    }
+
+    /// A thread configuration loader that starts another thread on each of
+    /// its first `limit` loads, so that every pass of a reload finds a
+    /// thread it has not refreshed and the reload runs all its passes.
+    struct SpawningThreadConfigLoader {
+        thread_manager: Arc<ThreadManager>,
+        config: Config,
+        spawned: AtomicUsize,
+        limit: usize,
+    }
+
+    impl ThreadConfigLoader for SpawningThreadConfigLoader {
+        fn load(
+            &self,
+            _context: ThreadConfigContext,
+        ) -> codex_config::ThreadConfigLoaderFuture<'_, Vec<ThreadConfigSource>> {
+            Box::pin(async move {
+                if self.spawned.fetch_add(1, Ordering::SeqCst) < self.limit {
+                    self.thread_manager
+                        .start_thread(codex_core::StartThreadOptions::new(self.config.clone()))
+                        .await
+                        .expect("a thread started during the reload");
+                }
+                Ok(Vec::new())
+            })
+        }
+    }
+
+    /// A host that keeps one thread out of every configuration refresh.
+    struct KeepsOneThread(codex_protocol::ThreadId);
+
+    impl crate::AppServerHost for KeepsOneThread {
+        fn thread_config_refresh_refused(&self, thread_id: codex_protocol::ThreadId) -> bool {
+            thread_id == self.0
+        }
+    }
+
+    /// A thread its host keeps is left out of the sweep that ends a reload
+    /// whose passes ran out with threads still unrefreshed, which disables
+    /// those threads' enterprise MCP authentication.
+    #[tokio::test]
+    async fn the_final_sweep_leaves_the_threads_a_host_keeps() -> anyhow::Result<()> {
+        let home = TempDir::new()?;
+        let config = ConfigManager::without_managed_config_for_tests(home.path().to_path_buf())
+            .load_latest_config(Some(home.path().to_path_buf()))
+            .await?;
+        let thread_manager = Arc::new(
+            codex_core::test_support::thread_manager_with_models_provider_and_home(
+                CodexAuth::from_api_key("dummy"),
+                config.model_provider.clone(),
+                config.codex_home.to_path_buf(),
+                Arc::new(EnvironmentManager::default_for_tests()),
+            ),
+        );
+        let kept = thread_manager
+            .start_thread(codex_core::StartThreadOptions::new(config.clone()))
+            .await?;
+        thread_manager
+            .start_thread(codex_core::StartThreadOptions::new(config.clone()))
+            .await?;
+        let loader = Arc::new(SpawningThreadConfigLoader {
+            thread_manager: Arc::clone(&thread_manager),
+            config,
+            spawned: AtomicUsize::new(0),
+            limit: 12,
+        });
+        let config_manager = ConfigManager::new(
+            home.path().to_path_buf(),
+            Vec::new(),
+            LoaderOverrides::without_managed_config_for_tests(),
+            /*strict_config*/ false,
+            CloudConfigBundleLoader::default(),
+            Arg0DispatchPaths::default(),
+            loader.clone(),
+        )
+        .with_host(Some(crate::AppServerHostHandle::new(
+            Arc::new(KeepsOneThread(kept.thread_id)) as Arc<dyn crate::AppServerHost>,
+        )));
+        let before = kept.thread.config().await;
+        // The threads started during the last pass are left unrefreshed, so
+        // the sweep runs.
+        let _ = reload_mcp_config(&thread_manager, &config_manager).await;
+        assert!(
+            loader.spawned.load(Ordering::SeqCst) >= 3,
+            "the reload did not run all its passes"
+        );
+        assert!(
+            Arc::ptr_eq(&before, &kept.thread.config().await),
+            "the final sweep changed a thread its host keeps"
         );
         Ok(())
     }

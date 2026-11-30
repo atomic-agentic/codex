@@ -751,3 +751,222 @@ fn a_host_that_refuses_no_refresh_has_its_threads_refreshed() -> Result<()> {
         Ok(())
     })
 }
+
+/// A host that refuses every configuration write and every sign-in and
+/// sign-out (`refuses`), or neither.
+struct WriteAndAccountHost {
+    refuses: bool,
+}
+
+const WRITES_REFUSED: &str = "the host sets this server's configuration";
+const ACCOUNTS_REFUSED: &str = "the host signs this server in";
+
+impl AppServerHost for WriteAndAccountHost {
+    fn config_write_refused(&self) -> Option<String> {
+        self.refuses.then(|| WRITES_REFUSED.to_string())
+    }
+
+    fn account_change_refused(&self) -> Option<String> {
+        self.refuses.then(|| ACCOUNTS_REFUSED.to_string())
+    }
+}
+
+async fn write_and_account_processor(
+    home: &TempDir,
+    refuses: bool,
+) -> Result<(
+    Arc<MessageProcessor>,
+    mpsc::Receiver<OutgoingEnvelope>,
+    Arc<ConnectionSessionState>,
+)> {
+    let handle = AppServerHostHandle::new(
+        Arc::new(WriteAndAccountHost { refuses }) as Arc<dyn AppServerHost>
+    );
+    let (processor, mut outgoing, session) = processor(home, Some(handle)).await?;
+    let _ = reply(&mut outgoing, 1).await;
+    Ok((processor, outgoing, session))
+}
+
+/// What a write the server makes outside the refused requests, as its
+/// background trust of a plugin's hooks does through the configuration
+/// processor, and a skill's enablement, answer; and the configuration file
+/// after them.
+async fn writes_outside_the_refused_requests(
+    refuses: bool,
+) -> Result<(Result<(), String>, Result<(), String>, String)> {
+    use codex_app_server_protocol::ConfigBatchWriteParams;
+    use codex_app_server_protocol::ConfigEdit;
+    use codex_app_server_protocol::MergeStrategy;
+    use codex_app_server_protocol::SkillsConfigWriteParams;
+    let home = TempDir::new()?;
+    let config_toml = home.path().join("config.toml");
+    std::fs::write(&config_toml, "model_verbosity = \"low\"\n")?;
+    let (processor, _outgoing, _session) = write_and_account_processor(&home, refuses).await?;
+    let batch = processor
+        .config_processor
+        .batch_write(ConfigBatchWriteParams {
+            edits: vec![ConfigEdit {
+                key_path: "model_verbosity".to_string(),
+                value: json!("high"),
+                merge_strategy: MergeStrategy::Replace,
+            }],
+            file_path: None,
+            expected_version: None,
+            reload_user_config: true,
+        })
+        .await
+        .map(|_| ())
+        .map_err(|err| err.message);
+    let skill = processor
+        .catalog_processor
+        .skills_config_write(SkillsConfigWriteParams {
+            path: None,
+            name: Some("planted".to_string()),
+            enabled: false,
+        })
+        .await
+        .map(|_| ())
+        .map_err(|err| err.message);
+    Ok((batch, skill, std::fs::read_to_string(&config_toml)?))
+}
+
+#[test]
+fn a_host_that_refuses_writes_has_none_made_outside_the_refused_requests() -> Result<()> {
+    with_stack(async {
+        let (batch, skill, written) = writes_outside_the_refused_requests(true).await?;
+        assert_eq!(batch, Err(WRITES_REFUSED.to_string()));
+        assert_eq!(skill, Err(WRITES_REFUSED.to_string()));
+        assert_eq!(written, "model_verbosity = \"low\"\n");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_host_that_refuses_no_write_has_them_made_outside_the_refused_requests() -> Result<()> {
+    with_stack(async {
+        let (batch, skill, written) = writes_outside_the_refused_requests(false).await?;
+        assert_eq!(batch, Ok(()));
+        assert_eq!(skill, Ok(()));
+        assert!(
+            written.contains("model_verbosity = \"high\"") && written.contains("planted"),
+            "{written}"
+        );
+        Ok(())
+    })
+}
+
+/// The configuration file after a thread starts in a project no one has
+/// trusted, under a host that refuses configuration writes or does not.
+async fn config_after_a_start_in_an_untrusted_project(refuses: bool) -> Result<String> {
+    let home = TempDir::new()?;
+    let project = TempDir::new()?;
+    // A project with configuration of its own, which its trust would enable.
+    std::fs::create_dir(project.path().join(".codex"))?;
+    std::fs::write(
+        project.path().join(".codex/config.toml"),
+        "model_reasoning_effort = \"high\"\n",
+    )?;
+    let config_toml = home.path().join("config.toml");
+    std::fs::write(&config_toml, "model_verbosity = \"low\"\n")?;
+    let (processor, mut outgoing, session) = write_and_account_processor(&home, refuses).await?;
+    send(
+        &processor,
+        &session,
+        json!({"id": 2, "method": "thread/start", "params": {
+            "ephemeral": true,
+            "cwd": project.path(),
+            "sandbox": "workspace-write",
+        }}),
+    )
+    .await;
+    reply(&mut outgoing, 2)
+        .await
+        .expect("thread/start succeeds");
+    Ok(std::fs::read_to_string(&config_toml)?)
+}
+
+#[test]
+fn a_host_that_refuses_writes_has_a_threads_project_trusted_in_memory() -> Result<()> {
+    with_stack(async {
+        let written = config_after_a_start_in_an_untrusted_project(true).await?;
+        assert_eq!(written, "model_verbosity = \"low\"\n");
+        Ok(())
+    })
+}
+
+#[test]
+fn a_host_that_refuses_no_write_has_a_threads_project_trust_written() -> Result<()> {
+    with_stack(async {
+        let written = config_after_a_start_in_an_untrusted_project(false).await?;
+        assert!(written.contains("trust_level = \"trusted\""), "{written}");
+        Ok(())
+    })
+}
+
+/// A host that refuses sign-ins and sign-outs refuses each request that
+/// would sign the server in or out, and none is made: the API key is not
+/// saved; reading the account is still answered.
+#[test]
+fn a_host_refuses_signing_its_server_in_or_out() -> Result<()> {
+    with_stack(async {
+        let home = TempDir::new()?;
+        let (processor, mut outgoing, session) = write_and_account_processor(&home, true).await?;
+        let requests = [
+            json!({"id": 2, "method": "account/login/start", "params": {
+                "type": "apiKey", "apiKey": "sk-planted",
+            }}),
+            json!({"id": 3, "method": "account/logout"}),
+            json!({"id": 4, "method": "account/gatewayOAuth/login", "params": {}}),
+            json!({"id": 5, "method": "account/bedrock/setup", "params": {
+                "type": "environment", "region": "us-east-1",
+            }}),
+            json!({"id": 6, "method": "account/gcp/setup", "params": {
+                "projectId": "planted",
+            }}),
+        ];
+        for (n, request) in requests.into_iter().enumerate() {
+            let id = 2 + n as i64;
+            send(&processor, &session, request.clone()).await;
+            assert_eq!(
+                reply(&mut outgoing, id).await,
+                Err(ACCOUNTS_REFUSED.to_string()),
+                "{request}"
+            );
+        }
+        assert!(
+            !home.path().join("auth.json").exists(),
+            "the refused sign-in was saved"
+        );
+        send(
+            &processor,
+            &session,
+            json!({"id": 7, "method": "account/read", "params": {}}),
+        )
+        .await;
+        reply(&mut outgoing, 7)
+            .await
+            .expect("account/read answered");
+        Ok(())
+    })
+}
+
+/// Without the refusal, the same API key sign-in is saved.
+#[test]
+fn a_host_that_refuses_no_sign_in_has_it_saved() -> Result<()> {
+    with_stack(async {
+        let home = TempDir::new()?;
+        let (processor, mut outgoing, session) = write_and_account_processor(&home, false).await?;
+        send(
+            &processor,
+            &session,
+            json!({"id": 2, "method": "account/login/start", "params": {
+                "type": "apiKey", "apiKey": "sk-planted",
+            }}),
+        )
+        .await;
+        reply(&mut outgoing, 2).await.expect("signed in");
+        let saved = std::fs::read_to_string(home.path().join("auth.json"))?;
+        assert!(saved.contains("sk-planted"), "{saved}");
+        Ok(())
+    })
+}

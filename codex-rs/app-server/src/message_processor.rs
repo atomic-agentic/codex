@@ -315,6 +315,19 @@ fn changes_configuration(request: &ClientRequest) -> bool {
     )
 }
 
+/// Whether `request` signs the server in or out (see
+/// [`crate::AppServerHost::account_change_refused`]).
+fn changes_account(request: &ClientRequest) -> bool {
+    matches!(
+        request,
+        ClientRequest::LoginAccount { .. }
+            | ClientRequest::GatewayOAuthLogin { .. }
+            | ClientRequest::LogoutAccount { .. }
+            | ClientRequest::BedrockSetup { .. }
+            | ClientRequest::GcpSetup { .. }
+    )
+}
+
 impl MessageProcessor {
     /// Create a new `MessageProcessor`, retaining a handle to the outgoing
     /// `Sender` so handlers can enqueue messages to be written to stdout.
@@ -1097,6 +1110,13 @@ impl MessageProcessor {
         if let Some(host) = &self.host
             && changes_configuration(&codex_request)
             && let Some(why) = host.config_write_refused()
+        {
+            return Err(invalid_request(why));
+        }
+        // And what would sign the server in or out.
+        if let Some(host) = &self.host
+            && changes_account(&codex_request)
+            && let Some(why) = host.account_change_refused()
         {
             return Err(invalid_request(why));
         }

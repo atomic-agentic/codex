@@ -126,6 +126,14 @@ impl ConfigManager {
         self
     }
 
+    /// Why the host refuses every write to this server's configuration, if
+    /// it does ([`crate::AppServerHost::config_write_refused`]).
+    pub(crate) fn config_write_refused(&self) -> Option<String> {
+        self.host
+            .as_ref()
+            .and_then(|host| host.config_write_refused())
+    }
+
     /// Whether the host keeps the thread `thread_id` out of a refresh of
     /// loaded threads' configuration.
     pub(crate) fn thread_refresh_refused(&self, thread_id: codex_protocol::ThreadId) -> bool {
