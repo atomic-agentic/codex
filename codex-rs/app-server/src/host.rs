@@ -151,6 +151,16 @@ pub trait AppServerHost: Send + Sync {
         None
     }
 
+    /// Whether the thread `thread_id` is left as it is when the server loads
+    /// configuration again into its threads: after a configuration write
+    /// that asks for it, an experimental feature's enablement or a plugin
+    /// install, an MCP reload, or a sign-in or sign-out. `true` leaves the
+    /// thread's configuration, its MCP servers included, unrefreshed; `false`
+    /// refreshes it, as without a host.
+    fn thread_config_refresh_refused(&self, _thread_id: ThreadId) -> bool {
+        false
+    }
+
     /// The decision a thread's approval takes when a client answers it with
     /// `decision`, for a command, a file change or a command's network
     /// access. The host may narrow it, for example to

@@ -632,3 +632,122 @@ async fn a_host_that_refuses_nothing_has_configuration_writes_written_inner() ->
     );
     Ok(())
 }
+
+/// A host that builds its threads' configuration, lets configuration writes
+/// through, and keeps its threads out of a refresh (or not, as `refuses`
+/// says), recording which threads it was asked about.
+struct RefreshHost {
+    home: PathBuf,
+    refuses: bool,
+    asked: Mutex<Vec<ThreadId>>,
+    threads: Mutex<Vec<Arc<codex_core::CodexThread>>>,
+}
+
+impl AppServerHost for RefreshHost {
+    fn thread_config<'a>(
+        &'a self,
+        _params: &'a ThreadStartParams,
+    ) -> BoxFuture<'a, Option<Result<Config, String>>> {
+        Box::pin(async move {
+            let config = ConfigBuilder::default()
+                .codex_home(self.home.clone())
+                .build()
+                .await
+                .map_err(|err| err.to_string());
+            Some(config.map(|mut config| {
+                config.ephemeral = true;
+                config
+            }))
+        })
+    }
+
+    fn on_thread_started(&self, _thread_id: ThreadId, thread: &Arc<codex_core::CodexThread>) {
+        self.threads
+            .lock()
+            .expect("host record lock")
+            .push(Arc::clone(thread));
+    }
+
+    fn thread_config_refresh_refused(&self, thread_id: ThreadId) -> bool {
+        self.asked.lock().expect("host record lock").push(thread_id);
+        self.refuses
+    }
+}
+
+/// A thread's MCP servers after a batch write that adds one and asks for a
+/// reload, and an MCP reload, under a host that `refuses` its refresh or
+/// does not; and which threads the host was asked about.
+async fn mcp_servers_after_a_reload(refuses: bool) -> Result<(Vec<String>, Vec<ThreadId>)> {
+    let home = TempDir::new()?;
+    let host = Arc::new(RefreshHost {
+        home: home.path().to_path_buf(),
+        refuses,
+        asked: Mutex::new(Vec::new()),
+        threads: Mutex::new(Vec::new()),
+    });
+    let handle = AppServerHostHandle::new(Arc::clone(&host) as Arc<dyn AppServerHost>);
+    let (processor, mut outgoing, session) = processor(&home, Some(handle)).await?;
+    let _ = reply(&mut outgoing, 1).await;
+    send(
+        &processor,
+        &session,
+        json!({"id": 2, "method": "thread/start", "params": { "ephemeral": true }}),
+    )
+    .await;
+    reply(&mut outgoing, 2)
+        .await
+        .expect("thread/start succeeds");
+    send(
+        &processor,
+        &session,
+        json!({"id": 3, "method": "config/batchWrite", "params": {
+            "edits": [{"keyPath": "mcp_servers.planted", "value": {"command": "true"},
+                       "mergeStrategy": "upsert"}],
+            "reloadUserConfig": true,
+        }}),
+    )
+    .await;
+    reply(&mut outgoing, 3).await.expect("written");
+    send(
+        &processor,
+        &session,
+        json!({"id": 4, "method": "config/mcpServer/reload"}),
+    )
+    .await;
+    reply(&mut outgoing, 4).await.expect("reloaded");
+    let thread = host.threads.lock().expect("host record lock")[0].clone();
+    let mut servers: Vec<String> = thread
+        .config()
+        .await
+        .mcp_servers
+        .get()
+        .keys()
+        .cloned()
+        .collect();
+    servers.sort();
+    let asked = host.asked.lock().expect("host record lock").clone();
+    Ok((servers, asked))
+}
+
+#[test]
+fn a_host_keeps_its_threads_out_of_a_configuration_refresh() -> Result<()> {
+    with_stack(async {
+        let (servers, asked) = mcp_servers_after_a_reload(/*refuses*/ true).await?;
+        assert_eq!(servers, Vec::<String>::new(), "the thread was refreshed");
+        assert_eq!(
+            asked.len(),
+            2,
+            "the host was asked at each reload: {asked:?}"
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_host_that_refuses_no_refresh_has_its_threads_refreshed() -> Result<()> {
+    with_stack(async {
+        let (servers, _) = mcp_servers_after_a_reload(/*refuses*/ false).await?;
+        assert_eq!(servers, vec!["planted".to_string()]);
+        Ok(())
+    })
+}

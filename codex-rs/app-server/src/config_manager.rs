@@ -56,6 +56,8 @@ pub(crate) struct ConfigManager {
     network_policy_snapshot: Arc<RwLock<Option<Arc<ApplicationPolicySnapshot>>>>,
     /// Captured before config loading so a reload also revokes pending startups.
     mcp_ema_cancellation: Arc<Mutex<EmaCancellationRoots>>,
+    /// The embedding host, which may keep its threads out of a refresh.
+    host: Option<crate::AppServerHostHandle>,
 }
 
 #[derive(Default)]
@@ -114,7 +116,22 @@ impl ConfigManager {
             network_policy_reload: Arc::new(tokio::sync::Semaphore::new(/*permits*/ 1)),
             network_policy_snapshot: Arc::default(),
             mcp_ema_cancellation: Arc::default(),
+            host: None,
         }
+    }
+
+    /// This manager, its refreshes of loaded threads asking `host` first.
+    pub(crate) fn with_host(mut self, host: Option<crate::AppServerHostHandle>) -> Self {
+        self.host = host;
+        self
+    }
+
+    /// Whether the host keeps the thread `thread_id` out of a refresh of
+    /// loaded threads' configuration.
+    pub(crate) fn thread_refresh_refused(&self, thread_id: codex_protocol::ThreadId) -> bool {
+        self.host
+            .as_ref()
+            .is_some_and(|host| host.thread_config_refresh_refused(thread_id))
     }
 
     pub(crate) fn codex_home(&self) -> &Path {
