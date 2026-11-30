@@ -534,3 +534,101 @@ async fn a_host_refuses_a_reload_of_a_thread_that_is_not_running_inner() -> Resu
     );
     Ok(())
 }
+
+/// A host that refuses every request writing the server's configuration or
+/// applying it to the threads, and counts what it was asked.
+#[derive(Default)]
+struct ConfigRefusingHost {
+    asked: std::sync::atomic::AtomicUsize,
+}
+
+impl AppServerHost for ConfigRefusingHost {
+    fn config_write_refused(&self) -> Option<String> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Some("the host sets this server's configuration".to_string())
+    }
+}
+
+#[test]
+fn a_host_refuses_configuration_writes_and_nothing_is_written() -> Result<()> {
+    with_stack(a_host_refuses_configuration_writes_and_nothing_is_written_inner())
+}
+
+async fn a_host_refuses_configuration_writes_and_nothing_is_written_inner() -> Result<()> {
+    let home = TempDir::new()?;
+    let config_toml = home.path().join("config.toml");
+    std::fs::write(&config_toml, "model_verbosity = \"low\"\n")?;
+    let host = Arc::new(ConfigRefusingHost::default());
+    let handle = AppServerHostHandle::new(Arc::clone(&host) as Arc<dyn AppServerHost>);
+    let (processor, mut outgoing, session) = processor(&home, Some(handle)).await?;
+    let _ = reply(&mut outgoing, 1).await;
+    let requests = [
+        json!({"id": 2, "method": "config/batchWrite", "params": {
+            "edits": [{"keyPath": "model_verbosity", "value": "high", "mergeStrategy": "replace"}],
+            "reloadUserConfig": true,
+        }}),
+        json!({"id": 3, "method": "config/value/write", "params": {
+            "keyPath": "model_verbosity", "value": "high", "mergeStrategy": "replace",
+        }}),
+        json!({"id": 4, "method": "experimentalFeature/enablement/set", "params": {
+            "enablement": {"apps": true},
+        }}),
+        json!({"id": 5, "method": "config/mcpServer/reload"}),
+    ];
+    let count = requests.len();
+    for (n, request) in requests.into_iter().enumerate() {
+        let id = 2 + n as i64;
+        send(&processor, &session, request).await;
+        assert_eq!(
+            reply(&mut outgoing, id).await,
+            Err("the host sets this server's configuration".to_string()),
+            "request {id}"
+        );
+    }
+    assert_eq!(
+        host.asked.load(std::sync::atomic::Ordering::SeqCst),
+        count,
+        "the host was asked about each"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&config_toml)?,
+        "model_verbosity = \"low\"\n",
+        "the configuration was written"
+    );
+    Ok(())
+}
+
+/// A host that leaves configuration writes alone (the trait's default) gets
+/// them written, as without a host.
+struct DefaultHost;
+
+impl AppServerHost for DefaultHost {}
+
+#[test]
+fn a_host_that_refuses_nothing_has_configuration_writes_written() -> Result<()> {
+    with_stack(a_host_that_refuses_nothing_has_configuration_writes_written_inner())
+}
+
+async fn a_host_that_refuses_nothing_has_configuration_writes_written_inner() -> Result<()> {
+    let home = TempDir::new()?;
+    let config_toml = home.path().join("config.toml");
+    std::fs::write(&config_toml, "model_verbosity = \"low\"\n")?;
+    let handle = AppServerHostHandle::new(Arc::new(DefaultHost) as Arc<dyn AppServerHost>);
+    let (processor, mut outgoing, session) = processor(&home, Some(handle)).await?;
+    let _ = reply(&mut outgoing, 1).await;
+    send(
+        &processor,
+        &session,
+        json!({"id": 2, "method": "config/value/write", "params": {
+            "keyPath": "model_verbosity", "value": "high", "mergeStrategy": "replace",
+        }}),
+    )
+    .await;
+    reply(&mut outgoing, 2).await.expect("written");
+    let written = std::fs::read_to_string(&config_toml)?;
+    assert!(
+        written.contains("model_verbosity = \"high\""),
+        "the configuration was not written: {written}"
+    );
+    Ok(())
+}

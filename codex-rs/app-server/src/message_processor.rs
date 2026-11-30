@@ -182,6 +182,9 @@ pub(crate) struct MessageProcessor {
     turn_processor: TurnRequestProcessor,
     windows_sandbox_processor: WindowsSandboxRequestProcessor,
     request_serialization_queues: RequestSerializationQueues,
+    /// What an embedding program decides for the server, here whether it
+    /// takes configuration writes from clients.
+    host: Option<crate::AppServerHostHandle>,
 }
 
 #[derive(Debug)]
@@ -287,6 +290,29 @@ pub(crate) struct MessageProcessorArgs {
     pub(crate) plugin_startup_tasks: Option<PluginStartupConfig>,
     /// What an embedding program decides for the server's threads.
     pub(crate) host: Option<crate::AppServerHostHandle>,
+}
+
+/// Whether `request` writes the server's configuration or applies
+/// configuration to its threads (see [`crate::AppServerHost::config_write_refused`]).
+fn changes_configuration(request: &ClientRequest) -> bool {
+    matches!(
+        request,
+        ClientRequest::ConfigValueWrite { .. }
+            | ClientRequest::ConfigBatchWrite { .. }
+            | ClientRequest::ExperimentalFeatureEnablementSet { .. }
+            | ClientRequest::ModelProviderConfigWrite { .. }
+            | ClientRequest::SkillsConfigWrite { .. }
+            | ClientRequest::SkillsExtraRootsSet { .. }
+            | ClientRequest::PluginInstall { .. }
+            | ClientRequest::PluginUninstall { .. }
+            | ClientRequest::PluginReconcile { .. }
+            | ClientRequest::PluginShareCheckout { .. }
+            | ClientRequest::MarketplaceAdd { .. }
+            | ClientRequest::MarketplaceRemove { .. }
+            | ClientRequest::MarketplaceUpgrade { .. }
+            | ClientRequest::ExternalAgentConfigImport { .. }
+            | ClientRequest::McpServerRefresh { .. }
+    )
 }
 
 impl MessageProcessor {
@@ -603,7 +629,7 @@ impl MessageProcessor {
             thread_watch_manager,
             Arc::clone(&skills_watcher),
             turn_cost_worker.as_ref().map(TurnCostWorker::handle),
-            host,
+            host.clone(),
         );
         if let Some(startup_config) = plugin_startup_tasks {
             let reload_config = match startup_config {
@@ -691,6 +717,7 @@ impl MessageProcessor {
             turn_processor,
             windows_sandbox_processor,
             request_serialization_queues,
+            host,
         }
     }
 
@@ -1064,6 +1091,14 @@ impl MessageProcessor {
             && !session.experimental_api_enabled()
         {
             return Err(invalid_request(experimental_required_message(reason)));
+        }
+        // A host that builds its threads' configuration itself may refuse
+        // what would write the server's or apply it to them.
+        if let Some(host) = &self.host
+            && changes_configuration(&codex_request)
+            && let Some(why) = host.config_write_refused()
+        {
+            return Err(invalid_request(why));
         }
         let connection_id = connection_request_id.connection_id;
         self.initialize_processor.track_initialized_request(
