@@ -411,6 +411,10 @@ async fn reload_user_config_inner(config_manager: &ConfigManager, thread_manager
     }
     let thread_ids = thread_manager.list_thread_ids().await;
     for thread_id in thread_ids {
+        // A thread whose configuration its host keeps is left as it is.
+        if config_manager.thread_refresh_refused(thread_id) {
+            continue;
+        }
         let Ok(thread) = thread_manager.get_thread(thread_id).await else {
             continue;
         };

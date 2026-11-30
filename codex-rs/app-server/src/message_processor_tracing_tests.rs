@@ -264,7 +264,8 @@ pub(super) async fn build_test_processor_with_host(
         CloudConfigBundleLoader::default(),
         Arg0DispatchPaths::default(),
         Arc::new(codex_config::NoopThreadConfigLoader),
-    );
+    )
+    .with_host(host.clone());
     let analytics_events_client = analytics_events_client_from_config(
         Arc::clone(&auth_manager),
         config.as_ref(),

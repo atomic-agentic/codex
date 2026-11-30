@@ -65,6 +65,10 @@ async fn reload_mcp_config_with_policy(
         };
         let mut targets = Vec::new();
         for thread_id in thread_manager.list_thread_ids().await {
+            // A thread whose configuration its host keeps is left as it is.
+            if config_manager.thread_refresh_refused(thread_id) {
+                continue;
+            }
             match thread_manager.get_thread(thread_id).await {
                 Ok(thread) => {
                     if !completed.iter().any(|done| Arc::ptr_eq(done, &thread)) {
