@@ -602,7 +602,12 @@ fn create_filesystem_args(
     unreadable_ancestors_of_writable_roots.sort_by_key(|path| path_depth(path));
 
     for unreadable_root in &unreadable_ancestors_of_writable_roots {
-        append_unreadable_root_args(&mut bwrap_args, unreadable_root, &allowed_write_paths)?;
+        append_unreadable_root_args(
+            &mut bwrap_args,
+            unreadable_root,
+            &allowed_write_paths,
+            &daemon_directory,
+        )?;
     }
 
     for writable_root in &sorted_writable_roots {
@@ -735,7 +740,12 @@ fn create_filesystem_args(
         }
         nested_unreadable_roots.sort_by_key(|path| path_depth(path));
         for unreadable_root in nested_unreadable_roots {
-            append_unreadable_root_args(&mut bwrap_args, &unreadable_root, &allowed_write_paths)?;
+            append_unreadable_root_args(
+                &mut bwrap_args,
+                &unreadable_root,
+                &allowed_write_paths,
+                &daemon_directory,
+            )?;
         }
     }
 
@@ -751,7 +761,12 @@ fn create_filesystem_args(
         .collect();
     rootless_unreadable_roots.sort_by_key(|path| path_depth(path));
     for unreadable_root in rootless_unreadable_roots {
-        append_unreadable_root_args(&mut bwrap_args, &unreadable_root, &allowed_write_paths)?;
+        append_unreadable_root_args(
+            &mut bwrap_args,
+            &unreadable_root,
+            &allowed_write_paths,
+            &daemon_directory,
+        )?;
     }
 
     if options.mask_wslg_distro
@@ -1205,6 +1220,7 @@ fn append_unreadable_root_args(
     bwrap_args: &mut BwrapArgs,
     unreadable_root: &Path,
     allowed_write_paths: &[PathBuf],
+    daemon_directory: &Path,
 ) -> Result<()> {
     if let Some(symlink) =
         first_writable_symlink_component_in_path(unreadable_root, allowed_write_paths)
@@ -1221,6 +1237,21 @@ fn append_unreadable_root_args(
             unreadable_root.display(),
             symlink.display()
         )));
+    }
+
+    // Every bind exposing the daemon directory immediately covers it with a
+    // read-only empty tmpfs, and binds inside it are refused. A second file
+    // mask there would require creating its destination on that empty tmpfs.
+    // Keep the ordinary path handling for missing paths, links, directories
+    // and aliases outside the verified directory.
+    if unreadable_root.parent() == Some(daemon_directory) {
+        use std::os::unix::fs::FileTypeExt;
+        match fs::symlink_metadata(unreadable_root) {
+            Ok(metadata) if metadata.is_file() || metadata.file_type().is_socket() => return Ok(()),
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
     }
 
     if !unreadable_root.exists() {
