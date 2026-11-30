@@ -844,6 +844,45 @@ fn mounts_dev_before_writable_dev_binds() {
 }
 
 #[test]
+fn file_mask_inside_the_mandatory_daemon_mask_is_redundant() {
+    let temp = TempDir::new().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let directory = root.join("masked");
+    fs::create_dir(&directory).unwrap();
+    let child = directory.join("marker");
+    fs::write(&child, b"").unwrap();
+    let socket = directory.join("test-socket");
+    let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let external = root.join("external-marker");
+    fs::hard_link(&child, &external).unwrap();
+    let mut plan = BwrapArgs {
+        args: Vec::new(),
+        preserved_files: Vec::new(),
+        synthetic_mount_targets: Vec::new(),
+    };
+    append_daemon_socket_masks(
+        &mut plan.args,
+        &root,
+        &BTreeSet::from([directory.clone()]),
+    )
+    .unwrap();
+    let parent_mask = vec![
+        "--perms".to_string(),
+        "000".to_string(),
+        "--tmpfs".to_string(),
+        path_to_string(&directory),
+        "--remount-ro".to_string(),
+        path_to_string(&directory),
+    ];
+    append_unreadable_root_args(&mut plan, &child, &[], &directory).unwrap();
+    append_unreadable_root_args(&mut plan, &socket, &[], &directory).unwrap();
+    assert_eq!(plan.args, parent_mask);
+    append_unreadable_root_args(&mut plan, &external, &[], &directory).unwrap();
+    assert_eq!(plan.args.last(), Some(&path_to_string(&external)));
+    assert_eq!(plan.preserved_files.len(), 1);
+}
+
+#[test]
 fn non_utf8_daemon_socket_mask_path_is_rejected() {
     let daemon_directory = PathBuf::from(OsString::from_vec(b"/tmp/codex-daemon-\xff".to_vec()));
     assert!(
