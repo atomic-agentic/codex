@@ -556,9 +556,11 @@ impl SandboxManager {
                         SandboxTransformError::EnvironmentNetworkProxy(message)
                     }
                 })?;
-                exec.command = std::iter::once(MACOS_PATH_TO_SEATBELT_EXECUTABLE.to_owned())
-                    .chain(args)
-                    .collect();
+                exec.command = crate::seatbelt_launcher::launch_command(
+                    crate::seatbelt_launcher::seatbelt_launcher(),
+                    MACOS_PATH_TO_SEATBELT_EXECUTABLE,
+                    args,
+                );
             }
             #[cfg(not(target_os = "macos"))]
             SandboxType::MacosSeatbelt => return Err(SandboxTransformError::SeatbeltUnavailable),
