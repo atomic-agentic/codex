@@ -39,9 +39,17 @@ use windows_sys::Win32::Security::EqualSid;
 use windows_sys::Win32::Security::GENERIC_MAPPING;
 use windows_sys::Win32::Security::GetAce;
 use windows_sys::Win32::Security::GetAclInformation;
+use windows_sys::Win32::Security::GetSecurityDescriptorControl;
+use windows_sys::Win32::Security::InitializeSecurityDescriptor;
 use windows_sys::Win32::Security::IsValidAcl;
 use windows_sys::Win32::Security::MapGenericMask;
 use windows_sys::Win32::Security::OWNER_SECURITY_INFORMATION;
+use windows_sys::Win32::Security::SE_DACL_AUTO_INHERITED;
+use windows_sys::Win32::Security::SE_DACL_PROTECTED;
+use windows_sys::Win32::Security::SECURITY_DESCRIPTOR;
+use windows_sys::Win32::Security::SetKernelObjectSecurity;
+use windows_sys::Win32::Security::SetSecurityDescriptorControl;
+use windows_sys::Win32::Security::SetSecurityDescriptorDacl;
 use windows_sys::Win32::Storage::FileSystem::CreateFileW;
 use windows_sys::Win32::Storage::FileSystem::DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_ALL_ACCESS;
@@ -64,7 +72,7 @@ use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
 use windows_sys::Win32::Storage::FileSystem::VOLUME_NAME_NONE;
 use windows_sys::Win32::Storage::FileSystem::WRITE_DAC;
 use windows_sys::Win32::Storage::FileSystem::WRITE_OWNER;
-use windows_sys::Win32::System::SystemServices::MAXIMUM_ALLOWED;
+use windows_sys::Win32::System::SystemServices::SECURITY_DESCRIPTOR_REVISION;
 const SE_KERNEL_OBJECT: u32 = 6;
 const OBJECT_INHERIT_ACE_FLAG: u8 = 0x01;
 const INHERIT_ONLY_ACE: u8 = 0x08;
@@ -546,8 +554,14 @@ unsafe fn ensure_allow_mask_aces_with_inheritance_impl(
     access_mode: ACCESS_MODE,
     inheritance: u32,
 ) -> Result<bool> {
-    // Only directories need MAXIMUM_ALLOWED to suppress child ACL propagation.
-    // On active EXE/DLL files, it can request access that causes sharing violations.
+    // A root-only directory update must not touch the directory's children,
+    // so it is read and written through one handle opened for READ_CONTROL |
+    // WRITE_DAC alone and set with SetKernelObjectSecurity (below), which
+    // never propagates inheritable ACEs to existing children. Share modes
+    // govern only data and delete access, so no other handle on the directory
+    // can refuse this open with a sharing violation; MAXIMUM_ALLOWED, which
+    // includes DELETE for the owner, was refused by any handle opened without
+    // FILE_SHARE_DELETE, such as another process's current directory.
     let directory = if inheritance == 0
         && path
             .metadata()
@@ -556,11 +570,11 @@ unsafe fn ensure_allow_mask_aces_with_inheritance_impl(
     {
         Some(
             OpenOptions::new()
-                .access_mode(MAXIMUM_ALLOWED)
+                .access_mode(READ_CONTROL | WRITE_DAC)
                 .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
                 .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
                 .open(path)
-                .context("open ACL target for root-only update (MAXIMUM_ALLOWED)")?,
+                .context("open ACL target for root-only update (READ_CONTROL | WRITE_DAC)")?,
         )
     } else {
         None
@@ -650,18 +664,19 @@ unsafe fn ensure_allow_mask_aces_with_inheritance_impl(
         if code2 != ERROR_SUCCESS {
             return Err(anyhow!("SetEntriesInAclW failed: {code2}"));
         }
+        if let Some(directory) = directory {
+            set_dacl_without_propagation(&directory, p_sd, p_new_dacl)
+                .with_context(|| format!("root-only ACL update on {}", path.display()))?;
+            return Ok(true);
+        }
         // For files and inheriting directory grants, request ACL-write access only
         // when an update is needed. Use the same long-path support as the read handle.
-        let handle = match directory {
-            // MAXIMUM_ALLOWED suppresses propagation of existing inheritable ACEs too.
-            Some(directory) => directory,
-            None => OpenOptions::new()
-                .access_mode(READ_CONTROL | WRITE_DAC)
-                .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
-                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-                .open(path)
-                .context("open ACL target for update (READ_CONTROL | WRITE_DAC)")?,
-        };
+        let handle = OpenOptions::new()
+            .access_mode(READ_CONTROL | WRITE_DAC)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .context("open ACL target for update (READ_CONTROL | WRITE_DAC)")?;
         let code3 = SetSecurityInfo(
             handle.as_raw_handle() as _,
             1,
@@ -683,6 +698,48 @@ unsafe fn ensure_allow_mask_aces_with_inheritance_impl(
         LocalFree(p_sd as HLOCAL);
     }
     result
+}
+
+/// Writes `dacl` as the DACL of the object `handle` refers to, and nothing
+/// else: SetKernelObjectSecurity sets this object's descriptor without the
+/// automatic propagation SetSecurityInfo applies to a directory's children.
+/// The DACL's protected and auto-inherited flags are kept as `current` (the
+/// descriptor `dacl` was made from) has them, so later propagation from the
+/// parent treats the object as before.
+///
+/// # Safety
+/// `current` must be a valid security descriptor and `dacl` a valid ACL.
+unsafe fn set_dacl_without_propagation(
+    handle: &std::fs::File,
+    current: *mut c_void,
+    dacl: *mut ACL,
+) -> Result<()> {
+    let kept_flags = SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED;
+    let mut control = 0u16;
+    let mut revision = 0u32;
+    if GetSecurityDescriptorControl(current, &mut control, &mut revision) == 0 {
+        return Err(std::io::Error::last_os_error()).context("read the DACL's control flags");
+    }
+    let mut descriptor: SECURITY_DESCRIPTOR = std::mem::zeroed();
+    let descriptor_ptr = (&mut descriptor as *mut SECURITY_DESCRIPTOR).cast::<c_void>();
+    if InitializeSecurityDescriptor(descriptor_ptr, SECURITY_DESCRIPTOR_REVISION) == 0 {
+        return Err(std::io::Error::last_os_error()).context("initialize a security descriptor");
+    }
+    if SetSecurityDescriptorDacl(descriptor_ptr, 1, dacl, 0) == 0 {
+        return Err(std::io::Error::last_os_error()).context("place the new DACL");
+    }
+    if SetSecurityDescriptorControl(descriptor_ptr, kept_flags, control & kept_flags) == 0 {
+        return Err(std::io::Error::last_os_error()).context("keep the DACL's control flags");
+    }
+    if SetKernelObjectSecurity(
+        handle.as_raw_handle() as HANDLE,
+        DACL_SECURITY_INFORMATION,
+        descriptor_ptr,
+    ) == 0
+    {
+        return Err(std::io::Error::last_os_error()).context("SetKernelObjectSecurity");
+    }
+    Ok(())
 }
 
 /// Ensure all provided SIDs have an allow ACE with the requested mask on the path.
