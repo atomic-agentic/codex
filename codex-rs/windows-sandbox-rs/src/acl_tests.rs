@@ -3,6 +3,7 @@ use super::deny_ace_already_present;
 use super::ensure_allow_mask_aces_with_inheritance;
 use super::ensure_handle_is_not_filesystem_root;
 use super::fetch_dacl_handle;
+use super::path_mask_allows;
 use crate::token::LocalSid;
 use crate::winutil::to_wide;
 use pretty_assertions::assert_eq;
@@ -11,6 +12,7 @@ use std::fs::OpenOptions;
 use std::os::windows::fs::OpenOptionsExt;
 use std::path::Path;
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
+use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
 use windows_sys::Win32::Foundation::HLOCAL;
 use windows_sys::Win32::Foundation::LocalFree;
 use windows_sys::Win32::Security::ACL_SIZE_INFORMATION;
@@ -20,12 +22,19 @@ use windows_sys::Win32::Security::Authorization::SDDL_REVISION_1;
 use windows_sys::Win32::Security::DACL_SECURITY_INFORMATION;
 use windows_sys::Win32::Security::GetAclInformation;
 use windows_sys::Win32::Security::GetSecurityDescriptorControl;
+use windows_sys::Win32::Security::SE_DACL_AUTO_INHERITED;
 use windows_sys::Win32::Security::SE_DACL_PROTECTED;
 use windows_sys::Win32::Security::SetFileSecurityW;
 use windows_sys::Win32::Security::UNPROTECTED_DACL_SECURITY_INFORMATION;
+use windows_sys::Win32::Storage::FileSystem::DELETE;
 use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
 use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_DELETE;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE;
+use windows_sys::Win32::Storage::FileSystem::FILE_TRAVERSE;
 use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
+use windows_sys::Win32::Storage::FileSystem::SYNCHRONIZE;
 
 #[test]
 fn deny_ace_update_failure_is_an_error() {
@@ -194,4 +203,50 @@ fn noninheriting_read_attributes_preserve_unprotected_child_dacl() {
         .unwrap()
     });
     assert_eq!(acl_snapshot(&child), before);
+}
+
+#[test]
+fn root_only_update_succeeds_while_another_handle_refuses_delete_sharing() {
+    let directory = tempfile::tempdir().expect("create directory");
+    let target = LocalSid::from_string("S-1-5-21-915763429-1123581321-271828182-4245").unwrap();
+    // A process's current directory is held this way: traverse access,
+    // shared for reading and writing but not for deletion.
+    let _held = OpenOptions::new()
+        .access_mode(FILE_TRAVERSE | SYNCHRONIZE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(directory.path())
+        .expect("hold the directory without delete sharing");
+    // The hold refuses any open that asks for delete access, as a
+    // MAXIMUM_ALLOWED open by the directory's owner does.
+    let refused = OpenOptions::new()
+        .access_mode(DELETE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(directory.path())
+        .expect_err("delete access is refused while the directory is held");
+    assert_eq!(refused.raw_os_error(), Some(ERROR_SHARING_VIOLATION as i32));
+    let flags = SE_DACL_AUTO_INHERITED | SE_DACL_PROTECTED;
+    let before = acl_snapshot(directory.path()).0 & flags;
+
+    assert!(unsafe {
+        ensure_allow_mask_aces_with_inheritance(
+            directory.path(),
+            &[target.as_ptr()],
+            FILE_READ_ATTRIBUTES,
+            /*inheritance*/ 0,
+        )
+        .expect("update the held directory's DACL")
+    });
+    assert!(
+        path_mask_allows(
+            directory.path(),
+            &[target.as_ptr()],
+            FILE_READ_ATTRIBUTES,
+            /*require_all_bits*/ true,
+        )
+        .unwrap(),
+        "the grant is in the DACL"
+    );
+    assert_eq!(acl_snapshot(directory.path()).0 & flags, before);
 }
