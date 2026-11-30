@@ -138,6 +138,19 @@ pub trait AppServerHost: Send + Sync {
         None
     }
 
+    /// Whether a request that writes the server's configuration, or applies
+    /// configuration to the server's threads, is refused, and why: writing a
+    /// value or a batch of them (`config/value/write`, `config/batchWrite`),
+    /// enabling an experimental feature, writing a model provider's or the
+    /// skills' configuration, setting extra skill roots, installing,
+    /// uninstalling, reconciling or checking out a plugin, adding, removing or
+    /// upgrading a marketplace, importing another agent's configuration, and
+    /// refreshing the threads' MCP servers. A refused request writes nothing
+    /// and reloads nothing; its client gets the reason. `None` lets it go on.
+    fn config_write_refused(&self) -> Option<String> {
+        None
+    }
+
     /// The decision a thread's approval takes when a client answers it with
     /// `decision`, for a command, a file change or a command's network
     /// access. The host may narrow it, for example to
