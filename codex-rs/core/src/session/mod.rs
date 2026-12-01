@@ -4,6 +4,7 @@ use crate::McpRefreshReason;
 use crate::PromptCacheKey;
 use crate::WithTurnExtensionData;
 use crate::runtime_auth::RuntimeAuthSlot;
+use crate::thread_manager::HostOwnedForkPolicy;
 use codex_login::AuthOwner;
 use std::collections::BTreeMap;
 use std::collections::HashMap;
@@ -737,10 +738,12 @@ impl Session {
             .get::<codex_extension_api::SessionIsolation>()
             .map(|policy| *policy)
             .unwrap_or_default();
+        let host_owns_policy = thread_extension_init.get::<HostOwnedForkPolicy>().is_some();
         // Manager-owned threads and inline delegates bind roots at the same startup boundary.
         let selected_capability_roots =
             match thread_extension_init.get::<Vec<SelectedCapabilityRoot>>() {
                 Some(roots) => roots.as_ref().clone(),
+                None if host_owns_policy => Vec::new(),
                 None => {
                     // Resume restores this thread's saved roots, including roots for environments
                     // it will select again later. New children inherit roots regardless of copied history.
@@ -905,7 +908,11 @@ impl Session {
         }
         let configured_config = Arc::clone(&config);
         let multi_agent_version = config.multi_agent_version_override().or_else(|| {
-            resolve_multi_agent_version(&conversation_history, inherited_multi_agent_version)
+            if host_owns_policy {
+                inherited_multi_agent_version
+            } else {
+                resolve_multi_agent_version(&conversation_history, inherited_multi_agent_version)
+            }
         });
         let history_mode = conversation_history.get_history_mode(
             requested_history_mode.unwrap_or_else(|| thread_store.default_history_mode()),
@@ -913,11 +920,18 @@ impl Session {
         let base_instructions = config
             .base_instructions
             .clone()
-            .or_else(|| conversation_history.get_base_instructions().map(|s| s.text))
+            .or_else(|| {
+                if host_owns_policy {
+                    None
+                } else {
+                    conversation_history.get_base_instructions().map(|s| s.text)
+                }
+            })
             .unwrap_or_else(|| render_model_instructions(&model_info));
 
         // A fork records its initial catalog in the new thread's creation metadata.
-        let dynamic_tools = if dynamic_tools.is_empty()
+        let dynamic_tools = if !host_owns_policy
+            && dynamic_tools.is_empty()
             && matches!(conversation_history, InitialHistory::Forked(_))
         {
             conversation_history.get_dynamic_tools().unwrap_or_default()
@@ -925,6 +939,9 @@ impl Session {
             dynamic_tools
         };
         let disabled_plugin_ids = disabled_plugin_ids.unwrap_or_else(|| {
+            if host_owns_policy {
+                return Vec::new();
+            }
             let settings_owner = match &conversation_history {
                 InitialHistory::Resumed(resumed) => Some(resumed.conversation_id),
                 InitialHistory::Forked(_) => forked_from_thread_id,

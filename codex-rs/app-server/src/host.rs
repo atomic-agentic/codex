@@ -12,6 +12,8 @@ use std::sync::Arc;
 
 use codex_app_server_protocol::ThreadStartParams;
 use codex_core::CodexThread;
+use codex_core::NewThread;
+use codex_core::StartThreadOptions;
 use codex_core::config::Config;
 use codex_exec_server::EnvironmentManager;
 use codex_extension_api::ExtensionEventSink;
@@ -20,12 +22,96 @@ use codex_extension_api::UserInstructionsProvider;
 use codex_login::AuthManager;
 use codex_protocol::ThreadId;
 use codex_protocol::approvals::ApplyPatchApprovalRequestEvent;
+use codex_protocol::error::CodexErr;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecApprovalRequestEvent;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReviewDecision;
+use codex_thread_store::ThreadStoreError;
 use futures::future::BoxFuture;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+use tokio::sync::watch;
+
+/// In-process access to this app-server's recorded-turn fork operation.
+/// Only the embedding host receives this handle.
+#[derive(Clone)]
+pub struct HostRecordedFork(pub(crate) mpsc::Sender<HostRecordedForkRequest>);
+
+/// A recovered thread and its host's ownership of its idle lifetime.
+#[must_use = "keep this handle while the host needs the recovered runtime"]
+pub struct HostForkedThread {
+    /// The thread running on the same app-server with the host's policy.
+    pub thread: NewThread,
+    // Only the host-side handle owns a sender. Its drop resumes normal idle unloading.
+    pub(crate) _lease: watch::Sender<()>,
+}
+
+pub(crate) struct HostRecordedForkLease(pub(crate) watch::Receiver<()>);
+
+pub(crate) struct HostRecordedForkRequest {
+    pub(crate) source: ThreadId,
+    pub(crate) completed_turn_id: String,
+    pub(crate) options: Box<StartThreadOptions>,
+    pub(crate) response: oneshot::Sender<Result<HostForkedThread, HostRecordedForkError>>,
+}
+
+/// A host-authorized recorded-turn fork could not be returned.
+#[derive(Debug, thiserror::Error)]
+pub enum HostRecordedForkError {
+    /// The server did not accept the request.
+    #[error("app-server recorded fork is unavailable")]
+    Unavailable,
+    /// The reply channel closed. The fork's outcome may be unknown.
+    #[error("app-server stopped before returning the recorded fork")]
+    ResponseLost,
+    /// The recorded input or destination was invalid.
+    #[error("{0}")]
+    InvalidRequest(String),
+    /// The store could not freeze the requested completed history.
+    #[error("cannot prepare recorded fork: {0}")]
+    Store(#[from] ThreadStoreError),
+    /// Codex could not start the destination.
+    #[error("cannot start recorded fork: {0}")]
+    Start(#[from] CodexErr),
+    /// The destination exists, but its app-server listener could not start.
+    #[error("cannot observe recorded fork {thread_id}: {message}")]
+    Listener {
+        thread_id: ThreadId,
+        message: String,
+    },
+}
+
+impl HostRecordedFork {
+    /// Fork a stored paginated thread through an exact completed turn using the
+    /// host's own runtime options, including its destination working directory.
+    /// The destination must use persistent history. Keep the returned handle
+    /// while the host needs the runtime independently of client subscriptions.
+    /// The host must authorize the source and verify any external checkpoint
+    /// before calling. After submission, dropping the future can lose the reply
+    /// while the fork still proceeds.
+    pub async fn fork_through_completed_turn(
+        &self,
+        source: ThreadId,
+        completed_turn_id: String,
+        options: StartThreadOptions,
+    ) -> Result<HostForkedThread, HostRecordedForkError> {
+        let (response, reply) = oneshot::channel();
+        self.0
+            .send(HostRecordedForkRequest {
+                source,
+                completed_turn_id,
+                options: Box::new(options),
+                response,
+            })
+            .await
+            .map_err(|_| HostRecordedForkError::Unavailable)?;
+        reply
+            .await
+            .map_err(|_| HostRecordedForkError::ResponseLost)?
+    }
+}
 
 /// An approval one of the server's threads waits on, as its host sees it
 /// before any client is asked.
@@ -87,9 +173,13 @@ pub trait AppServerHost: Send + Sync {
     /// event loop.
     fn on_thread_event(&self, _thread_id: ThreadId, _event: &Event) {}
 
-    /// Sees each thread `thread/start` starts, before the request is answered,
-    /// so the host can interrupt it or shut it down itself, as it could a
-    /// thread it started without the server.
+    /// Receives access to the app-server's in-process recorded fork operation
+    /// at startup. Return promptly and call the handle from a separate task.
+    fn on_recorded_fork_ready(&self, _fork: HostRecordedFork) {}
+
+    /// Sees each thread started by `thread/start` or the in-process recorded
+    /// fork operation, before the result is returned, so the host can register
+    /// it and control its lifecycle.
     fn on_thread_started(&self, _thread_id: ThreadId, _thread: &Arc<CodexThread>) {}
 
     /// Whether the server installs its own process-wide tracing subscriber

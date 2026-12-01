@@ -164,6 +164,9 @@ pub use crate::error_code::INPUT_TOO_LARGE_ERROR_CODE;
 pub use crate::error_code::INVALID_PARAMS_ERROR_CODE;
 pub use crate::host::AppServerHost;
 pub use crate::host::AppServerHostHandle;
+pub use crate::host::HostForkedThread;
+pub use crate::host::HostRecordedFork;
+pub use crate::host::HostRecordedForkError;
 pub use crate::host::ThreadApproval;
 pub use crate::transport::AppServerTransport;
 pub use crate::transport::RemoteControlStartupMode;
@@ -1095,10 +1098,11 @@ pub async fn run_main_with_transport_options(
                 PluginStartupTasks::Start
             )
             .then_some(plugin_startup_config),
-            host,
+            host: host.clone(),
         });
         processor.remote_control_processor.daemon_settings_file = daemon_settings_file;
         let processor = Arc::new(processor);
+        let (host_fork_tx, mut host_fork_rx) = mpsc::channel(1);
         let mut thread_created_rx = processor.thread_created_receiver();
         let mut running_turn_count_rx = processor.subscribe_running_assistant_turn_count();
         let mut active_admissions_rx = processor.turn_admission.subscribe_active();
@@ -1109,6 +1113,10 @@ pub async fn run_main_with_transport_options(
         let mut remote_control_status = remote_control_status_rx.borrow().clone();
         let transport_shutdown_token = transport_shutdown_token.clone();
         async move {
+            if let Some(host) = host {
+                host.on_recorded_fork_ready(HostRecordedFork(host_fork_tx));
+            }
+            let mut host_fork_tasks = tokio::task::JoinSet::new();
             let recovery_task = if managed_daemon {
                 match daemon_thread_recovery::start_recovery(
                     recovery_file.clone(),
@@ -1367,6 +1375,17 @@ pub async fn run_main_with_transport_options(
                         startup_warnings::send_warning(&initialize_notification_sender, message).await;
                     }
                     _ = connection_cleanup_tasks.reap_next() => {}
+                    Some(request) = host_fork_rx.recv(), if host_fork_tasks.is_empty() && !shutdown_state.requested() => {
+                        let processor = Arc::clone(&processor);
+                        host_fork_tasks.spawn(async move {
+                            processor.host_recorded_fork(request).await;
+                        });
+                    }
+                    Some(result) = host_fork_tasks.join_next(), if !host_fork_tasks.is_empty() => {
+                        if let Err(err) = result {
+                            warn!("host recorded fork task failed: {err}");
+                        }
+                    }
                     result = thread_listener_tasks.join_next(), if !thread_listener_tasks.is_empty() => {
                         if let Some(Err(err)) = result {
                             warn!("thread listener attachment failed: {err}");
@@ -1426,7 +1445,13 @@ pub async fn run_main_with_transport_options(
             }
             drop(snapshot);
             drop(thread_listener_tasks);
+            drop(host_fork_rx);
             if !shutdown_state.forced() {
+                while let Some(result) = host_fork_tasks.join_next().await {
+                    if let Err(err) = result {
+                        warn!("host recorded fork task failed: {err}");
+                    }
+                }
                 futures::future::join_all(connections.iter().map(
                     |(&connection_id, connection_state)| {
                         processor.connection_closed(connection_id, &connection_state.session)
@@ -1437,6 +1462,7 @@ pub async fn run_main_with_transport_options(
                 processor.drain_background_tasks().await;
                 processor.shutdown_threads().await;
             } else {
+                host_fork_tasks.abort_all();
                 connection_cleanup_tasks.abort();
             }
             info!(

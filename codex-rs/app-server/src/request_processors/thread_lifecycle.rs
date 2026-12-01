@@ -2,6 +2,7 @@ use super::thread_processor::THREAD_ITEMS_MAX_LIMIT;
 use super::thread_processor::thread_turns_page_size;
 use super::*;
 use crate::extensions::send_thread_warning;
+use crate::host::HostRecordedForkLease;
 use crate::thread_state::ListenerStateCandidate;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadQueueChangedNotification;
@@ -34,6 +35,7 @@ struct UnloadingState {
     delay: Duration,
     has_subscribers_rx: watch::Receiver<bool>,
     has_subscribers: (bool, Instant),
+    host_lease: Option<watch::Receiver<()>>,
     thread_status_rx: watch::Receiver<ThreadStatus>,
     is_active: (bool, Instant),
 }
@@ -42,6 +44,7 @@ impl UnloadingState {
     fn new(
         delay: Duration,
         has_subscribers_rx: watch::Receiver<bool>,
+        host_lease: Option<watch::Receiver<()>>,
         thread_status_rx: watch::Receiver<ThreadStatus>,
     ) -> Self {
         let has_subscribers = (*has_subscribers_rx.borrow(), Instant::now());
@@ -53,12 +56,16 @@ impl UnloadingState {
             delay,
             has_subscribers_rx,
             has_subscribers,
+            host_lease,
             thread_status_rx,
             is_active,
         }
     }
 
     fn unloading_target(&self) -> Option<Instant> {
+        if self.host_lease.is_some() {
+            return None;
+        }
         match (self.has_subscribers, self.is_active) {
             ((false, has_no_subscribers_since), (false, is_inactive_since)) => {
                 std::cmp::max(has_no_subscribers_since, is_inactive_since).checked_add(self.delay)
@@ -76,6 +83,14 @@ impl UnloadingState {
         let is_active = matches!(*self.thread_status_rx.borrow(), ThreadStatus::Active { .. });
         if self.is_active.0 != is_active {
             self.is_active = (is_active, Instant::now());
+        }
+        if self
+            .host_lease
+            .as_ref()
+            .is_some_and(|lease| lease.has_changed().is_err())
+        {
+            self.host_lease = None;
+            self.note_thread_activity_observed();
         }
     }
 
@@ -108,8 +123,17 @@ impl UnloadingState {
                     futures::future::pending::<()>().await;
                 }
             };
+            let host_lease = &mut self.host_lease;
             tokio::select! {
                 _ = unloading_sleep => return true,
+                _ = async {
+                    match host_lease {
+                        Some(lease) => { let _ = lease.changed().await; }
+                        None => futures::future::pending::<()>().await,
+                    }
+                } => {
+                    self.sync_receiver_values();
+                },
                 changed = self.has_subscribers_rx.changed() => {
                     if changed.is_err() {
                         return false;
@@ -350,6 +374,10 @@ async fn start_listener(
         .await;
     let is_v2_child = conversation.multi_agent_version() == Some(MultiAgentVersion::V2)
         && matches!(config_snapshot.session_source, SessionSource::SubAgent(_));
+    let host_lease = conversation
+        .thread_extension_data()
+        .get::<HostRecordedForkLease>()
+        .map(|lease| lease.0.clone());
     let thread_settings_baseline = thread_settings_from_config_snapshot(&config_snapshot);
     let thread_state = Arc::clone(listener_state.state());
     let (mut listener_command_rx, listener_generation, mut unloading_state, attached) = {
@@ -489,6 +517,7 @@ async fn start_listener(
             UnloadingState::new(
                 config.thread_unload_delay,
                 has_subscribers_rx,
+                host_lease,
                 thread_status_rx,
             ),
             attached,

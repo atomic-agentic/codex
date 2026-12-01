@@ -33,6 +33,32 @@ use test_case::test_case;
 use tokio::sync::Semaphore;
 use tokio::sync::mpsc;
 
+#[tokio::test]
+async fn host_fork_stays_loaded_without_subscribers_until_lease_drops() {
+    let (_subscribers, subscribers_rx) = watch::channel(false);
+    let (_status, status_rx) = watch::channel(ThreadStatus::Idle);
+    let (lease, lease_rx) = watch::channel(());
+    let mut state = UnloadingState::new(Duration::ZERO, subscribers_rx, Some(lease_rx), status_rx);
+
+    assert!(!state.should_unload_now());
+    tokio::select! {
+        biased;
+        _ = state.wait_for_unloading_trigger() => panic!("host still owns the lease"),
+        _ = tokio::task::yield_now() => {}
+    }
+
+    let (triggered, ()) = tokio::time::timeout(Duration::from_secs(1), async {
+        tokio::join!(state.wait_for_unloading_trigger(), async {
+            tokio::task::yield_now().await;
+            drop(lease);
+        })
+    })
+    .await
+    .expect("release wakes idle unloading");
+    assert!(triggered);
+    assert!(state.should_unload_now());
+}
+
 #[test_case(true; "listener attached before shutdown")]
 #[test_case(false; "listener attached after shutdown")]
 #[tokio::test]

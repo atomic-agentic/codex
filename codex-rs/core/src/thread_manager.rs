@@ -340,6 +340,9 @@ pub enum PromptCacheKey {
     Omit,
 }
 
+/// A host-owned fork uses source history for replay and lineage only.
+pub(crate) struct HostOwnedForkPolicy;
+
 pub struct StartThreadOptions {
     pub config: Config,
     /// Request-body cache key policy for this thread and its children. Hosts must reapply it on cold resume.
@@ -1858,6 +1861,28 @@ impl ThreadManager {
         .await
     }
 
+    /// Fork a prepared recorded boundary with fresh runtime policy from the host.
+    /// Source history is still used for model replay and durable lineage.
+    pub async fn fork_prepared_thread_with_host_policy(
+        &self,
+        mut options: StartThreadOptions,
+        prepared: PreparedFork,
+    ) -> CodexResult<NewThread> {
+        let source = options
+            .session_source
+            .get_or_insert_with(|| self.state.session_source.clone());
+        if source.is_non_root_agent()
+            || options.attached_thread
+            || options.internal_parent.is_some()
+        {
+            return Err(CodexErr::InvalidRequest(
+                "host recorded fork requires an independent root destination".to_string(),
+            ));
+        }
+        options.thread_extension_init.insert(HostOwnedForkPolicy);
+        self.fork_prepared_thread(options, prepared).await
+    }
+
     /// Fork prepared reference-backed history using the same snapshot semantics as copied forks.
     pub async fn fork_prepared_thread(
         &self,
@@ -1905,6 +1930,15 @@ impl ThreadManager {
             InitialHistory::Forked(_) => history.forked_from_id(),
             InitialHistory::New | InitialHistory::Cleared => None,
         };
+        let host_owns_policy = options
+            .thread_extension_init
+            .get::<HostOwnedForkPolicy>()
+            .is_some();
+        let policy_source = if host_owns_policy {
+            None
+        } else {
+            source_thread_id
+        };
         // Capture the live source before later startup work can unload it. Keep
         // the fork's own providers, not the source's task-bound callback.
         let instructions = self
@@ -1915,20 +1949,23 @@ impl ThreadManager {
                     .as_ref()
                     .unwrap_or(&self.state.session_source),
                 /*parent_thread_id*/ None,
-                source_thread_id,
+                policy_source,
                 options.thread_instructions_provider.clone(),
             )
             .await;
-        let multi_agent_version = self
-            .state
-            .effective_multi_agent_version_for_spawn(
-                &history,
-                /*session_source*/ None,
-                /*parent_thread_id*/ None,
-                source_thread_id,
-                &options.config,
-            )
-            .await;
+        let multi_agent_version = if host_owns_policy {
+            options.config.multi_agent_version_override()
+        } else {
+            self.state
+                .effective_multi_agent_version_for_spawn(
+                    &history,
+                    /*session_source*/ None,
+                    /*parent_thread_id*/ None,
+                    source_thread_id,
+                    &options.config,
+                )
+                .await
+        };
         let interrupted_marker = InterruptedTurnHistoryMarker::from_config_and_version(
             &options.config,
             multi_agent_version,
@@ -2697,8 +2734,10 @@ impl ThreadManagerState {
             instructions.user_provider = None;
             config.startup_warnings.extend(supplied.warnings);
         }
+        let host_owns_policy = thread_extension_init.get::<HostOwnedForkPolicy>().is_some();
         let (exec_policy, multi_agent_version) = match isolation {
             SessionIsolation::Isolated => (None, Some(MultiAgentVersion::Disabled)),
+            SessionIsolation::Inherit if host_owns_policy => (inherited_exec_policy, None),
             SessionIsolation::Inherit if prepared_child.is_some() => {
                 (inherited_exec_policy, Some(MultiAgentVersion::V2))
             }
@@ -2717,16 +2756,26 @@ impl ThreadManagerState {
             Some(child) => (child.originator, child.attachment_source),
             None => (
                 self.effective_originator(
-                    &initial_history,
+                    if host_owns_policy {
+                        &InitialHistory::New
+                    } else {
+                        &initial_history
+                    },
                     metrics_service_name.as_deref(),
                     &session_source,
                     parent_thread_id,
-                    forked_from_thread_id,
+                    if host_owns_policy {
+                        None
+                    } else {
+                        forked_from_thread_id
+                    },
                     parent_originator,
                 )
                 .await,
-                forked_from_thread_id
-                    .filter(|_| matches!(&initial_history, InitialHistory::Forked(_))),
+                // Attachment membership is mutable outside the frozen transcript.
+                forked_from_thread_id.filter(|_| {
+                    !host_owns_policy && matches!(&initial_history, InitialHistory::Forked(_))
+                }),
             ),
         };
         let startup_context = ThreadStartupContext {

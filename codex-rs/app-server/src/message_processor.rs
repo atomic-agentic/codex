@@ -19,6 +19,8 @@ use crate::extensions::thread_extensions;
 use crate::external_agent_migration::ExternalAgentConfigRequestProcessor;
 use crate::external_agent_migration::ExternalAgentConfigRequestProcessorArgs;
 use crate::fs_watch::FsWatchManager;
+use crate::host::HostRecordedForkError;
+use crate::host::HostRecordedForkRequest;
 use crate::host::host_thread_extensions;
 use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::ConnectionRequestId;
@@ -926,6 +928,26 @@ impl MessageProcessor {
         self.thread_processor
             .try_attach_thread_listener(thread_id, thread, connection_ids)
             .await;
+    }
+
+    pub(crate) async fn host_recorded_fork(&self, request: HostRecordedForkRequest) {
+        let HostRecordedForkRequest {
+            source,
+            completed_turn_id,
+            options,
+            response,
+        } = request;
+        let result = match self.turn_admission.admit() {
+            Ok(_permit) => {
+                self.thread_processor
+                    .host_recorded_fork(source, completed_turn_id, *options)
+                    .await
+            }
+            Err(_) => Err(HostRecordedForkError::Unavailable),
+        };
+        if let Err(Ok(fork)) = response.send(result) {
+            tracing::warn!(thread_id = %fork.thread.thread_id, "recorded fork reply dropped");
+        }
     }
 
     pub(crate) async fn drain_background_tasks(&self) {

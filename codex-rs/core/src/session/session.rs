@@ -947,6 +947,9 @@ impl Session {
                 .model(),
             session_configuration.provider
         );
+        let host_owns_policy = thread_extension_init
+            .remove::<HostOwnedForkPolicy>()
+            .is_some();
         let base_instructions_provenance = if config.base_instructions.is_some() {
             Some(
                 config
@@ -954,7 +957,9 @@ impl Session {
                     .clone()
                     .unwrap_or(BaseInstructionsProvenance::Custom),
             )
-        } else if let Some(inherited_base_instructions) = initial_history.get_base_instructions() {
+        } else if !host_owns_policy
+            && let Some(inherited_base_instructions) = initial_history.get_base_instructions()
+        {
             let BaseInstructions { text, provenance } = inherited_base_instructions;
             provenance.or_else(|| {
                 (text == render_model_instructions(&model_info)).then(|| {
@@ -1194,7 +1199,9 @@ impl Session {
             thread_extension_data.insert(crate::agent::helper_daybreak::Enrollment::Root);
         }
         thread_extension_data.insert(crate::context::GuardianReviewEvidence::default());
-        crate::model_search::SearchOwner::restore(&thread_extension_data, &initial_history);
+        if !host_owns_policy {
+            crate::model_search::SearchOwner::restore(&thread_extension_data, &initial_history);
+        }
         // Kick off independent async setup tasks in parallel to reduce startup latency.
         //
         // - initialize thread persistence with new or resumed session info

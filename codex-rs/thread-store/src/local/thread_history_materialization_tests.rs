@@ -33,6 +33,8 @@ use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode;
 use codex_protocol::protocol::TokenCountEvent;
+use codex_protocol::protocol::TurnAbortReason;
+use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::protocol::TurnStartedEvent;
 use codex_protocol::protocol::UserMessageEvent;
@@ -935,6 +937,90 @@ async fn referenced_paginated_rollout_projects_inherited_ordinal_range() {
     .await
     .expect("read child projection ordinal");
     assert_eq!((turn_ordinal, next_ordinal), (5, 8));
+}
+
+#[tokio::test]
+async fn completed_fork_boundary_replays_only_the_successful_prefix() {
+    let home = TempDir::new().expect("temp dir");
+    let store = projection_store(home.path()).await;
+    let source = ThreadId::default();
+    create_paginated_thread(&store, source).await;
+    store
+        .append_items(AppendThreadItemsParams {
+            thread_id: source,
+            items: vec![
+                turn_started("done"),
+                user_message("retained message"),
+                turn_completed("done"),
+                turn_started("aborted"),
+                user_message("aborted message"),
+                RolloutItem::EventMsg(EventMsg::TurnAborted(TurnAbortedEvent {
+                    root_turn_id: None,
+                    turn_id: Some("aborted".to_string()),
+                    reason: TurnAbortReason::Interrupted,
+                    error: None,
+                    started_at: None,
+                    completed_at: None,
+                    duration_ms: None,
+                })),
+                turn_started("active"),
+                user_message("active message"),
+            ],
+        })
+        .await
+        .expect("record completed, aborted and active turns");
+    store
+        .shutdown_thread(source)
+        .await
+        .expect("close the source writer");
+    drop(store);
+    let store = projection_store(home.path()).await;
+
+    let prepare = |turn: &str| {
+        store.prepare_fork(PrepareForkParams {
+            thread_id: source,
+            boundary: ForkBoundary::ThroughCompletedTurn(turn.to_string()),
+        })
+    };
+    let completed = prepare("done").await.expect("prepare completed turn");
+    assert!(contains_user_message(
+        &completed.model_context,
+        "retained message"
+    ));
+    assert!(!contains_user_message(
+        &completed.model_context,
+        "aborted message"
+    ));
+    assert!(!contains_user_message(
+        &completed.model_context,
+        "active message"
+    ));
+    drop(completed);
+    for turn in ["aborted", "active", "missing"] {
+        assert!(
+            matches!(
+                prepare(turn).await,
+                Err(crate::ThreadStoreError::InvalidRequest { .. })
+            ),
+            "accepted {turn}"
+        );
+    }
+
+    // The existing public through-turn boundary still permits a recorded interruption.
+    let aborted = prepare_paginated_fork(
+        &store,
+        source,
+        ForkBoundary::ThroughTurn("aborted".to_string()),
+    )
+    .await;
+    assert!(contains_user_message(
+        &aborted.model_context,
+        "aborted message"
+    ));
+    assert!(!contains_user_message(
+        &aborted.model_context,
+        "active message"
+    ));
 }
 
 #[tokio::test]

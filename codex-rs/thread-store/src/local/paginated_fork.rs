@@ -140,9 +140,16 @@ pub(super) async fn history_base_at_boundary(
     let pool = store.thread_history_db().await?;
     let position = match boundary {
         ForkBoundary::Latest => latest_position,
-        ForkBoundary::ThroughTurn(turn_id) => {
+        ForkBoundary::ThroughTurn(turn_id) | ForkBoundary::ThroughCompletedTurn(turn_id) => {
             let visible = lineage.for_history_page().await?;
             let row = find_visible_turn(pool, &visible, turn_id.as_str()).await?;
+            if matches!(boundary, ForkBoundary::ThroughCompletedTurn(_))
+                && row.status != "completed"
+            {
+                return Err(ThreadStoreError::InvalidRequest {
+                    message: format!("turn '{turn_id}' did not complete successfully"),
+                });
+            }
             if row.status == "inProgress" {
                 return Err(ThreadStoreError::InvalidRequest {
                     message: format!("lastTurnId '{turn_id}' identifies an in-progress turn"),

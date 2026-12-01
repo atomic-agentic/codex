@@ -20,6 +20,9 @@ use super::thread_lifecycle::thread_closing_for_resume;
 use super::*;
 use crate::connection_rpc_gate::ConnectionRpcGate;
 use crate::error_code::method_not_found;
+use crate::host::HostForkedThread;
+use crate::host::HostRecordedForkError;
+use crate::host::HostRecordedForkLease;
 use crate::thread_sample::SampleTask;
 use crate::thread_sample::SampleThread;
 use crate::thread_sample::generate_sample;
@@ -3991,6 +3994,75 @@ impl ThreadRequestProcessor {
             connection_ids,
         )
         .await;
+    }
+
+    pub(crate) async fn host_recorded_fork(
+        &self,
+        source: ThreadId,
+        completed_turn_id: String,
+        mut options: StartThreadOptions,
+    ) -> Result<HostForkedThread, HostRecordedForkError> {
+        let host = self
+            .host
+            .as_ref()
+            .ok_or(HostRecordedForkError::Unavailable)?;
+        if completed_turn_id.is_empty() {
+            return Err(HostRecordedForkError::InvalidRequest(
+                "a completed turn id is required".to_string(),
+            ));
+        }
+        if options.config.ephemeral {
+            return Err(HostRecordedForkError::InvalidRequest(
+                "recorded fork requires a persistent destination".to_string(),
+            ));
+        }
+
+        let source_thread = self
+            .thread_store
+            .read_thread(codex_thread_store::ReadThreadParams {
+                thread_id: source,
+                include_archived: false,
+                include_history: false,
+            })
+            .await?;
+        if !matches!(source_thread.history_mode, ThreadHistoryMode::Paginated) {
+            return Err(HostRecordedForkError::InvalidRequest(
+                "recorded fork requires a paginated source".to_string(),
+            ));
+        }
+        let prepared = self
+            .thread_store
+            .prepare_fork(codex_thread_store::PrepareForkParams {
+                thread_id: source,
+                boundary: codex_thread_store::ForkBoundary::ThroughCompletedTurn(completed_turn_id),
+            })
+            .await?;
+        options.history_mode = Some(ThreadHistoryMode::Paginated);
+        let (lease, lease_rx) = watch::channel(());
+        options
+            .thread_extension_init
+            .insert(HostRecordedForkLease(lease_rx));
+        let fork = self
+            .thread_manager
+            .fork_prepared_thread_with_host_policy(options, prepared)
+            .await?;
+        host.on_thread_started(fork.thread_id, &fork.thread);
+
+        // As with daemon recovery, start the event listener without attaching a client.
+        self.thread_watch_manager
+            .upsert_thread(&fork.thread_id.to_string())
+            .await;
+        let state = self.thread_state_manager.thread_state(fork.thread_id).await;
+        self.ensure_listener_task_running(fork.thread_id, Arc::clone(&fork.thread), state)
+            .await
+            .map_err(|err| HostRecordedForkError::Listener {
+                thread_id: fork.thread_id,
+                message: err.message,
+            })?;
+        Ok(HostForkedThread {
+            thread: fork,
+            _lease: lease,
+        })
     }
 
     async fn thread_resume_inner(

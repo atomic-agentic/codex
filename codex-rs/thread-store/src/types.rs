@@ -210,6 +210,8 @@ pub enum ForkBoundary {
     Latest,
     /// Inherit history through the newest visible occurrence of this turn.
     ThroughTurn(String),
+    /// Inherit history through the newest visible occurrence of a successfully completed turn.
+    ThroughCompletedTurn(String),
     /// Inherit history preceding the original visible occurrence of this turn.
     BeforeTurn(String),
 }

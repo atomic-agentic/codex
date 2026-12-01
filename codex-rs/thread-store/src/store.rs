@@ -316,6 +316,9 @@ pub trait ThreadStore: Any + Send + Sync {
 
     /// Freezes source history and model context used to initialize a referenced fork.
     ///
+    /// A completed-turn boundary must verify successful completion as part of the
+    /// same history snapshot used to prepare replay.
+    ///
     /// Stores without reference-backed fork support can retain this default implementation.
     fn prepare_fork(&self, _params: PrepareForkParams) -> ThreadStoreFuture<'_, PreparedFork> {
         Box::pin(async {
