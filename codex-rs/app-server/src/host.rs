@@ -3,13 +3,15 @@
 //! A host that runs the app-server inside its own process can hand it an
 //! [`AppServerHost`] through [`crate::AppServerRuntimeOptions::host`]. Each
 //! method answers one question the server otherwise answers for itself, from
-//! `CODEX_HOME`, its configuration files and the request; every default
-//! answers "decide as you would without a host", so a host overrides only
-//! what it owns.
+//! `CODEX_HOME`, its configuration files and the request. Ordinary transport
+//! defaults preserve the server's existing decisions. Managed-local mutations
+//! require explicit authority from the host.
 
 use std::fmt;
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_core::CodexThread;
 use codex_core::NewThread;
@@ -54,8 +56,25 @@ pub(crate) struct HostRecordedForkRequest {
     pub(crate) source: ThreadId,
     pub(crate) completed_turn_id: String,
     pub(crate) options: Box<StartThreadOptions>,
+    pub(crate) grant: Option<HostRecordedForkGrant>,
     pub(crate) response: oneshot::Sender<Result<HostForkedThread, HostRecordedForkError>>,
 }
+
+/// The prepared fork target the host is about to authorize.
+pub struct HostRecordedForkTarget {
+    /// The actual stored source thread.
+    pub source: ThreadId,
+    /// The exact completed turn used as the stored source boundary.
+    pub completed_turn_id: String,
+    /// The destination working directory from the host's runtime options.
+    pub destination: PathBuf,
+}
+
+/// One-use authorization supplied by the embedding host for an exact fork.
+/// The app-server invokes it after preparing the history and before creating
+/// the destination. It is never sent over a client transport.
+pub type HostRecordedForkGrant =
+    Box<dyn FnOnce(HostRecordedForkTarget) -> BoxFuture<'static, Result<(), String>> + Send>;
 
 /// A host-authorized recorded-turn fork could not be returned.
 #[derive(Debug, thiserror::Error)]
@@ -69,6 +88,9 @@ pub enum HostRecordedForkError {
     /// The recorded input or destination was invalid.
     #[error("{0}")]
     InvalidRequest(String),
+    /// The embedding application's authority did not allow the fork.
+    #[error("recorded fork authority refused: {0}")]
+    AuthorityRefused(String),
     /// The store could not freeze the requested completed history.
     #[error("cannot prepare recorded fork: {0}")]
     Store(#[from] ThreadStoreError),
@@ -90,12 +112,37 @@ impl HostRecordedFork {
     /// while the host needs the runtime independently of client subscriptions.
     /// The host must authorize the source and verify any external checkpoint
     /// before calling. After submission, dropping the future can lose the reply
-    /// while the fork still proceeds.
+    /// while the fork still proceeds. Managed-local servers require
+    /// [`Self::fork_through_completed_turn_authorized`].
     pub async fn fork_through_completed_turn(
         &self,
         source: ThreadId,
         completed_turn_id: String,
         options: StartThreadOptions,
+    ) -> Result<HostForkedThread, HostRecordedForkError> {
+        self.submit(source, completed_turn_id, options, None).await
+    }
+
+    /// Fork with a one-use permission checked on the server before the
+    /// destination is created. The host must verify its current authority
+    /// for the exact source, checkpoint and worktree passed to `grant`.
+    pub async fn fork_through_completed_turn_authorized(
+        &self,
+        source: ThreadId,
+        completed_turn_id: String,
+        options: StartThreadOptions,
+        grant: HostRecordedForkGrant,
+    ) -> Result<HostForkedThread, HostRecordedForkError> {
+        self.submit(source, completed_turn_id, options, Some(grant))
+            .await
+    }
+
+    async fn submit(
+        &self,
+        source: ThreadId,
+        completed_turn_id: String,
+        options: StartThreadOptions,
+        grant: Option<HostRecordedForkGrant>,
     ) -> Result<HostForkedThread, HostRecordedForkError> {
         let (response, reply) = oneshot::channel();
         self.0
@@ -103,6 +150,7 @@ impl HostRecordedFork {
                 source,
                 completed_turn_id,
                 options: Box::new(options),
+                grant,
                 response,
             })
             .await
@@ -122,6 +170,18 @@ pub enum ThreadApproval<'a> {
     /// A file change.
     FileChange(&'a ApplyPatchApprovalRequestEvent),
 }
+
+/// A decoded request entering the managed-local host's mutation boundary.
+pub struct ManagedLocalRequest<'a> {
+    /// The identity allocated by the transport, independent of client data.
+    pub connection_id: u64,
+    /// The exact RPC, including its request identity and typed parameters.
+    pub request: &'a ClientRequest,
+}
+
+/// One exact managed-local grant, consumed by Codex at the submission boundary.
+pub type ManagedLocalOperationGrant =
+    Box<dyn FnOnce() -> BoxFuture<'static, Result<(), String>> + Send>;
 
 /// Decisions an embedding host makes for the app-server's threads.
 pub trait AppServerHost: Send + Sync {
@@ -166,6 +226,28 @@ pub trait AppServerHost: Send + Sync {
         _params: &'a ThreadStartParams,
     ) -> BoxFuture<'a, Option<Result<Config, String>>> {
         Box::pin(async { None })
+    }
+
+    /// Authorize a supported managed-local mutation when the queued RPC starts
+    /// handling. Implementations must verify a live application authority for
+    /// this connection and request. An error refuses the RPC before it reaches
+    /// the operation handler. Ordinary transports never invoke this hook.
+    fn authorize_managed_local_request<'a>(
+        &'a self,
+        _request: ManagedLocalRequest<'a>,
+    ) -> BoxFuture<'a, Result<(), String>> {
+        Box::pin(async { Err("managed local mutation needs host authority".to_string()) })
+    }
+
+    /// Take the grant for the exact queued managed-local `turn/start`.
+    /// Bind it to the connection and decoded request here. The returned
+    /// operation must revalidate the current application authority when Codex
+    /// consumes it after turn preparation and before calling Core.
+    fn prepare_managed_local_turn_start<'a>(
+        &'a self,
+        _request: ManagedLocalRequest<'a>,
+    ) -> BoxFuture<'a, Result<ManagedLocalOperationGrant, String>> {
+        Box::pin(async { Err("managed local turn start needs host authority".to_string()) })
     }
 
     /// Sees every event of every loaded thread, in order, before the server

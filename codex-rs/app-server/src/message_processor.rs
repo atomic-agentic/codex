@@ -21,6 +21,8 @@ use crate::external_agent_migration::ExternalAgentConfigRequestProcessorArgs;
 use crate::fs_watch::FsWatchManager;
 use crate::host::HostRecordedForkError;
 use crate::host::HostRecordedForkRequest;
+use crate::host::ManagedLocalOperationGrant;
+use crate::host::ManagedLocalRequest;
 use crate::host::host_thread_extensions;
 use crate::outgoing_message::ConnectionId;
 use crate::outgoing_message::ConnectionRequestId;
@@ -154,6 +156,7 @@ fn reject_removed_permission_profile(request: &JSONRPCRequest) -> Result<(), JSO
 
 pub(crate) struct MessageProcessor {
     pub(crate) turn_admission: TurnAdmission,
+    host: Option<crate::AppServerHostHandle>,
     user_verification: Arc<crate::user_verification::Service>,
     outgoing: Arc<OutgoingMessageSender>,
     startup_warnings: StartupWarnings,
@@ -605,7 +608,7 @@ impl MessageProcessor {
             thread_watch_manager,
             Arc::clone(&skills_watcher),
             turn_cost_worker.as_ref().map(TurnCostWorker::handle),
-            host,
+            host.clone(),
         );
         if let Some(startup_config) = plugin_startup_tasks {
             let reload_config = match startup_config {
@@ -661,6 +664,7 @@ impl MessageProcessor {
 
         Self {
             turn_admission,
+            host,
             user_verification,
             outgoing,
             startup_warnings: StartupWarnings {
@@ -930,17 +934,28 @@ impl MessageProcessor {
             .await;
     }
 
-    pub(crate) async fn host_recorded_fork(&self, request: HostRecordedForkRequest) {
+    pub(crate) async fn host_recorded_fork(
+        &self,
+        request: HostRecordedForkRequest,
+        managed_local: bool,
+    ) {
         let HostRecordedForkRequest {
             source,
             completed_turn_id,
             options,
+            grant,
             response,
         } = request;
+        if managed_local && grant.is_none() {
+            let _ = response.send(Err(HostRecordedForkError::AuthorityRefused(
+                "managed local fork needs a host grant".to_string(),
+            )));
+            return;
+        }
         let result = match self.turn_admission.admit() {
             Ok(_permit) => {
                 self.thread_processor
-                    .host_recorded_fork(source, completed_turn_id, *options)
+                    .host_recorded_fork(source, completed_turn_id, *options, grant)
                     .await
             }
             Err(_) => Err(HostRecordedForkError::Unavailable),
@@ -1082,6 +1097,25 @@ impl MessageProcessor {
             return Err(invalid_request("Not initialized"));
         }
 
+        let managed_mutation = if session.origin == crate::transport::ConnectionOrigin::ManagedLocal
+        {
+            match &codex_request {
+                ClientRequest::ThreadRead { .. } | ClientRequest::ThreadLoadedList { .. } => false,
+                ClientRequest::ThreadStart { .. }
+                | ClientRequest::ThreadResume { .. }
+                | ClientRequest::ThreadSetName { .. }
+                | ClientRequest::TurnStart { .. }
+                | ClientRequest::TurnSteer { .. } => true,
+                _ => {
+                    return Err(invalid_request(
+                        "request is unavailable on managed local transport",
+                    ));
+                }
+            }
+        } else {
+            false
+        };
+
         if let Some(reason) = codex_request.experimental_reason()
             && !session.experimental_api_enabled()
         {
@@ -1141,6 +1175,22 @@ impl MessageProcessor {
                     processor.outgoing.send_error(error_request_id, error).await;
                     return;
                 }
+                // The request may have waited behind another RPC while the
+                // host's claim changed. Check authority here, after dequeue.
+                let managed_turn_grant = if managed_mutation {
+                    match processor
+                        .managed_local_grant(connection_id, &codex_request)
+                        .await
+                    {
+                        Ok(grant) => grant,
+                        Err(error) => {
+                            processor.outgoing.send_error(error_request_id, error).await;
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
                 let processor_for_request = Arc::clone(&processor);
                 let originator = AuthStorageOriginator::from_client_name(
                     session.app_server_client_name().unwrap_or("none"),
@@ -1154,6 +1204,7 @@ impl MessageProcessor {
                             request_context,
                             session,
                             event_stream_ready,
+                            managed_turn_grant,
                         ),
                     ))
                     .await;
@@ -1177,6 +1228,33 @@ impl MessageProcessor {
         Ok(())
     }
 
+    async fn managed_local_grant(
+        &self,
+        connection_id: ConnectionId,
+        request: &ClientRequest,
+    ) -> Result<Option<ManagedLocalOperationGrant>, JSONRPCErrorError> {
+        let host = self
+            .host
+            .as_ref()
+            .ok_or_else(|| invalid_request("managed local transport has no host"))?;
+        let call = ManagedLocalRequest {
+            connection_id: connection_id.0,
+            request,
+        };
+        match request {
+            ClientRequest::TurnStart { .. } => host
+                .prepare_managed_local_turn_start(call)
+                .await
+                .map(Some)
+                .map_err(invalid_request),
+            _ => host
+                .authorize_managed_local_request(call)
+                .await
+                .map(|()| None)
+                .map_err(invalid_request),
+        }
+    }
+
     async fn handle_initialized_client_request(
         self: Arc<Self>,
         connection_request_id: ConnectionRequestId,
@@ -1184,6 +1262,7 @@ impl MessageProcessor {
         request_context: RequestContext,
         session: Arc<ConnectionSessionState>,
         event_stream_ready: Option<McpEventStreamReady>,
+        managed_turn_grant: Option<ManagedLocalOperationGrant>,
     ) -> Result<(), JSONRPCErrorError> {
         let connection_id = connection_request_id.connection_id;
         let app_server_client_name = session.app_server_client_name().map(str::to_string);
@@ -1788,6 +1867,7 @@ impl MessageProcessor {
                         params,
                         app_server_client_name.clone(),
                         client_version.clone(),
+                        managed_turn_grant,
                     )
                     .await
             }

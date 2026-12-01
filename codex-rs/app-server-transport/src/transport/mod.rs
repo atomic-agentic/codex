@@ -201,13 +201,15 @@ pub enum TransportEvent {
 pub enum ConnectionOrigin {
     Stdio,
     InProcess,
+    ManagedLocal,
     WebSocket,
     RemoteControl,
 }
 
 static CONNECTION_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 
-fn next_connection_id() -> ConnectionId {
+/// Assigns a fresh ID from the shared transport allocator.
+pub fn next_connection_id() -> ConnectionId {
     ConnectionId(CONNECTION_ID_COUNTER.fetch_add(1, Ordering::Relaxed))
 }
 

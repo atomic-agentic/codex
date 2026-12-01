@@ -174,7 +174,9 @@ impl Harness {
             installation_id: "11111111-1111-4111-8111-111111111111".into(),
             code_mode_session_provider: None,
             rpc_transport: match origin {
-                ConnectionOrigin::InProcess => AppServerRpcTransport::InProcess,
+                ConnectionOrigin::InProcess | ConnectionOrigin::ManagedLocal => {
+                    AppServerRpcTransport::InProcess
+                }
                 ConnectionOrigin::Stdio | ConnectionOrigin::RemoteControl => {
                     AppServerRpcTransport::Stdio
                 }
@@ -201,6 +203,7 @@ impl Harness {
                 // Keeping that case tests that authorization uses the connection's origin.
                 ConnectionOrigin::Stdio
                 | ConnectionOrigin::InProcess
+                | ConnectionOrigin::ManagedLocal
                 | ConnectionOrigin::RemoteControl => AppServerTransport::Stdio,
             },
         })

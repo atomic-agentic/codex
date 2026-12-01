@@ -22,7 +22,9 @@ use crate::connection_rpc_gate::ConnectionRpcGate;
 use crate::error_code::method_not_found;
 use crate::host::HostForkedThread;
 use crate::host::HostRecordedForkError;
+use crate::host::HostRecordedForkGrant;
 use crate::host::HostRecordedForkLease;
+use crate::host::HostRecordedForkTarget;
 use crate::thread_sample::SampleTask;
 use crate::thread_sample::SampleThread;
 use crate::thread_sample::generate_sample;
@@ -4001,6 +4003,7 @@ impl ThreadRequestProcessor {
         source: ThreadId,
         completed_turn_id: String,
         mut options: StartThreadOptions,
+        grant: Option<HostRecordedForkGrant>,
     ) -> Result<HostForkedThread, HostRecordedForkError> {
         let host = self
             .host
@@ -4034,7 +4037,9 @@ impl ThreadRequestProcessor {
             .thread_store
             .prepare_fork(codex_thread_store::PrepareForkParams {
                 thread_id: source,
-                boundary: codex_thread_store::ForkBoundary::ThroughCompletedTurn(completed_turn_id),
+                boundary: codex_thread_store::ForkBoundary::ThroughCompletedTurn(
+                    completed_turn_id.clone(),
+                ),
             })
             .await?;
         options.history_mode = Some(ThreadHistoryMode::Paginated);
@@ -4042,6 +4047,15 @@ impl ThreadRequestProcessor {
         options
             .thread_extension_init
             .insert(HostRecordedForkLease(lease_rx));
+        if let Some(grant) = grant {
+            grant(HostRecordedForkTarget {
+                source,
+                completed_turn_id,
+                destination: options.config.cwd.to_path_buf(),
+            })
+            .await
+            .map_err(HostRecordedForkError::AuthorityRefused)?;
+        }
         let fork = self
             .thread_manager
             .fork_prepared_thread_with_host_policy(options, prepared)

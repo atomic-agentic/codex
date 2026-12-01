@@ -126,7 +126,9 @@ impl InitializeRequestProcessor {
         }
         let originator = name.clone();
         let user_agent_suffix = format!("{name}; {version}");
-        let mutates_global_identity = !NON_ORIGINATING_CLIENT_NAMES.contains(&name.as_str());
+        let managed_local = session.origin == ConnectionOrigin::ManagedLocal;
+        let mutates_global_identity =
+            !managed_local && !NON_ORIGINATING_CLIENT_NAMES.contains(&name.as_str());
         let codex_home = self.config.codex_home.clone();
         if session
             .initialize(InitializedConnectionSessionState {
@@ -152,7 +154,7 @@ impl InitializeRequestProcessor {
                 .await;
         }
 
-        if capabilities.explicit_gateway_oauth || mutates_global_identity {
+        if !managed_local && (capabilities.explicit_gateway_oauth || mutates_global_identity) {
             // Only the first originating client may restore legacy automatic login.
             // Any explicit opt-in is sticky across subsequent connections.
             self.gateway_login_initialized.get_or_init(|| {

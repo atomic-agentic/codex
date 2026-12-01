@@ -61,10 +61,12 @@ impl Service {
         origin: ConnectionOrigin,
     ) -> Result<GuardedResponse, rpc::JSONRPCErrorError> {
         // A network peer must sign on its own device. Stdio belongs to the local
-        // parent process; in-process calls belong to the embedded application.
+        // parent process; the legacy in-process client belongs to the embedded application.
         if matches!(
             origin,
-            ConnectionOrigin::WebSocket | ConnectionOrigin::RemoteControl
+            ConnectionOrigin::WebSocket
+                | ConnectionOrigin::RemoteControl
+                | ConnectionOrigin::ManagedLocal
         ) && !matches!(operation, Operation::Status)
         {
             return Err(unavailable());

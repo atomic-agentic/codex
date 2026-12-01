@@ -134,6 +134,7 @@ pub mod in_process;
 mod log_write_warning;
 #[cfg(unix)]
 mod managed_daemon;
+mod managed_local;
 mod mcp_refresh;
 mod message_processor;
 mod model_catalog;
@@ -167,7 +168,13 @@ pub use crate::host::AppServerHostHandle;
 pub use crate::host::HostForkedThread;
 pub use crate::host::HostRecordedFork;
 pub use crate::host::HostRecordedForkError;
+pub use crate::host::HostRecordedForkGrant;
+pub use crate::host::HostRecordedForkTarget;
+pub use crate::host::ManagedLocalOperationGrant;
+pub use crate::host::ManagedLocalRequest;
 pub use crate::host::ThreadApproval;
+pub use crate::managed_local::ManagedLocalConnection;
+pub use crate::managed_local::ManagedLocalConnector;
 pub use crate::transport::AppServerTransport;
 pub use crate::transport::RemoteControlStartupMode;
 pub use crate::transport::app_server_control_socket_path;
@@ -531,6 +538,73 @@ pub async fn run_main_with_transport_options(
     auth: WebsocketAuthSettings,
     runtime_options: AppServerRuntimeOptions,
 ) -> IoResult<AppServerExit> {
+    run_main_impl(
+        arg0_paths,
+        cli_config_overrides,
+        loader_overrides,
+        strict_config,
+        default_analytics_enabled,
+        transport,
+        session_source,
+        auth,
+        runtime_options,
+        None,
+    )
+    .await
+}
+
+/// Starts the normal host-enabled processor for trusted, process-local clients only.
+///
+/// The receiver gets a connector once the processor is running. Dropping all
+/// connectors and connections closes the transport and drains the processor.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_main_with_managed_local_transport(
+    arg0_paths: Arg0DispatchPaths,
+    cli_config_overrides: CliConfigOverrides,
+    loader_overrides: LoaderOverrides,
+    strict_config: bool,
+    default_analytics_enabled: bool,
+    session_source: SessionSource,
+    mut runtime_options: AppServerRuntimeOptions,
+    ready: oneshot::Sender<ManagedLocalConnector>,
+) -> IoResult<AppServerExit> {
+    if runtime_options.host.is_none() {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "managed local transport requires an app-server host",
+        ));
+    }
+    runtime_options.install_shutdown_signal_handler = false;
+    runtime_options.remote_control_startup_mode = RemoteControlStartupMode::DisabledEphemeral;
+    run_main_impl(
+        arg0_paths,
+        cli_config_overrides,
+        loader_overrides,
+        strict_config,
+        default_analytics_enabled,
+        AppServerTransport::Off,
+        session_source,
+        WebsocketAuthSettings::default(),
+        runtime_options,
+        Some(ready),
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_main_impl(
+    arg0_paths: Arg0DispatchPaths,
+    cli_config_overrides: CliConfigOverrides,
+    loader_overrides: LoaderOverrides,
+    strict_config: bool,
+    default_analytics_enabled: bool,
+    transport: AppServerTransport,
+    session_source: SessionSource,
+    auth: WebsocketAuthSettings,
+    runtime_options: AppServerRuntimeOptions,
+    managed_local_ready: Option<oneshot::Sender<ManagedLocalConnector>>,
+) -> IoResult<AppServerExit> {
+    let managed_local = managed_local_ready.is_some();
     let cloud_skill_provider = match runtime_options.cloud_skills_snapshot {
         Some(path) => {
             let provider = tokio::task::spawn_blocking(move || {
@@ -920,73 +994,78 @@ pub async fn run_main_with_transport_options(
     }
     drop(unix_socket_startup_lock);
 
-    let remote_control_enabled = remote_control_policy == RemoteControlPolicy::Allowed
-        && remote_control_explicitly_requested
-        && state_db.is_some();
-    if remote_control_explicitly_requested && state_db.is_none() {
-        error!("remote control disabled because sqlite state db is unavailable");
-    }
-    let no_local_transport = transport_accept_handles.is_empty();
-    if no_local_transport
-        && remote_control_startup_mode != RemoteControlStartupMode::ResolvePersisted
-        && !remote_control_enabled
-    {
-        return Err(std::io::Error::new(
-            ErrorKind::InvalidInput,
-            if remote_control_policy == RemoteControlPolicy::DisabledByRequirements {
-                "no transport configured; remote control disabled by managed requirements"
-            } else if remote_control_explicitly_requested && state_db.is_none() {
-                "no transport configured; remote control disabled because sqlite state db is unavailable"
-            } else {
-                "no transport configured; use --listen or enable remote control"
-            },
-        ));
-    }
-
-    let (remote_control_accept_handle, remote_control_handle) = start_remote_control(
-        RemoteControlStartConfig {
-            runtime_auth: runtime_auth_slot
-                .clone()
-                .map(|slot| (slot, config.runtime_auth_mode)),
-            remote_control_url: config.chatgpt_base_url.clone(),
-            installation_id: installation_id.clone(),
-            policy: remote_control_policy,
-        },
-        state_db.clone(),
-        auth_manager.clone(),
-        transport_event_tx.clone(),
-        remote_control_shutdown_token.clone(),
-        app_server_client_name_rx,
-        remote_control_startup_mode,
-    )
-    .await?;
-    if no_local_transport
-        && remote_control_startup_mode == RemoteControlStartupMode::ResolvePersisted
-    {
-        let persisted_enabled = match remote_control_handle
-            .resolve_persisted_preference(/*app_server_client_name*/ None)
-            .await
+    let remote_control_handle = if managed_local {
+        None
+    } else {
+        let remote_control_enabled = remote_control_policy == RemoteControlPolicy::Allowed
+            && remote_control_explicitly_requested
+            && state_db.is_some();
+        if remote_control_explicitly_requested && state_db.is_none() {
+            error!("remote control disabled because sqlite state db is unavailable");
+        }
+        let no_local_transport = transport_accept_handles.is_empty();
+        if no_local_transport
+            && remote_control_startup_mode != RemoteControlStartupMode::ResolvePersisted
+            && !remote_control_enabled
         {
-            Ok(persisted_enabled) => persisted_enabled,
-            Err(err) => {
-                warn!("failed to resolve persisted remote control preference: {err}");
-                false
-            }
-        };
-        if !persisted_enabled {
-            transport_shutdown_token.cancel();
-            let _ = remote_control_accept_handle.await;
             return Err(std::io::Error::new(
                 ErrorKind::InvalidInput,
                 if remote_control_policy == RemoteControlPolicy::DisabledByRequirements {
                     "no transport configured; remote control disabled by managed requirements"
+                } else if remote_control_explicitly_requested && state_db.is_none() {
+                    "no transport configured; remote control disabled because sqlite state db is unavailable"
                 } else {
                     "no transport configured; use --listen or enable remote control"
                 },
             ));
         }
-    }
-    transport_accept_handles.push(remote_control_accept_handle);
+
+        let (remote_control_accept_handle, remote_control_handle) = start_remote_control(
+            RemoteControlStartConfig {
+                runtime_auth: runtime_auth_slot
+                    .clone()
+                    .map(|slot| (slot, config.runtime_auth_mode)),
+                remote_control_url: config.chatgpt_base_url.clone(),
+                installation_id: installation_id.clone(),
+                policy: remote_control_policy,
+            },
+            state_db.clone(),
+            auth_manager.clone(),
+            transport_event_tx.clone(),
+            remote_control_shutdown_token.clone(),
+            app_server_client_name_rx,
+            remote_control_startup_mode,
+        )
+        .await?;
+        if no_local_transport
+            && remote_control_startup_mode == RemoteControlStartupMode::ResolvePersisted
+        {
+            let persisted_enabled = match remote_control_handle
+                .resolve_persisted_preference(/*app_server_client_name*/ None)
+                .await
+            {
+                Ok(persisted_enabled) => persisted_enabled,
+                Err(err) => {
+                    warn!("failed to resolve persisted remote control preference: {err}");
+                    false
+                }
+            };
+            if !persisted_enabled {
+                transport_shutdown_token.cancel();
+                let _ = remote_control_accept_handle.await;
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    if remote_control_policy == RemoteControlPolicy::DisabledByRequirements {
+                        "no transport configured; remote control disabled by managed requirements"
+                    } else {
+                        "no transport configured; use --listen or enable remote control"
+                    },
+                ));
+            }
+        }
+        transport_accept_handles.push(remote_control_accept_handle);
+        Some(remote_control_handle)
+    };
 
     // Only the standalone server measures its local home, not embedded/cloud runtimes.
     if let Some(metrics) = otel.as_ref().and_then(codex_otel::OtelProvider::metrics) {
@@ -1091,8 +1170,12 @@ pub async fn run_main_with_transport_options(
             runtime_auth_slot,
             installation_id,
             code_mode_session_provider,
-            rpc_transport: analytics_rpc_transport(&transport),
-            remote_control_handle: Some(remote_control_handle.clone()),
+            rpc_transport: if managed_local {
+                AppServerRpcTransport::InProcess
+            } else {
+                analytics_rpc_transport(&transport)
+            },
+            remote_control_handle: remote_control_handle.clone(),
             plugin_startup_tasks: matches!(
                 runtime_options.plugin_startup_tasks,
                 PluginStartupTasks::Start
@@ -1109,8 +1192,12 @@ pub async fn run_main_with_transport_options(
         let mut connections = HashMap::<ConnectionId, ConnectionState>::new();
         let mut connection_cleanup_tasks = ConnectionCleanupTasks::new();
         let mut thread_listener_tasks = tokio::task::JoinSet::new();
-        let mut remote_control_status_rx = remote_control_handle.status_receiver();
-        let mut remote_control_status = remote_control_status_rx.borrow().clone();
+        let mut remote_control_status_rx = remote_control_handle
+            .as_ref()
+            .map(|handle| handle.status_receiver());
+        let mut remote_control_status = remote_control_status_rx
+            .as_ref()
+            .map(|receiver| receiver.borrow().clone());
         let transport_shutdown_token = transport_shutdown_token.clone();
         async move {
             if let Some(host) = host {
@@ -1337,14 +1424,16 @@ pub async fn run_main_with_transport_options(
                                                     connection_id,
                                                 )
                                                 .await;
-                                            initialize_notification_sender
-                                                .send_server_notification_to_connections(
-                                                    &[connection_id],
-                                                    ServerNotification::RemoteControlStatusChanged(
-                                                        remote_control_status.clone(),
-                                                    ),
-                                                )
-                                                .await;
+                                            if let Some(status) = &remote_control_status {
+                                                initialize_notification_sender
+                                                    .send_server_notification_to_connections(
+                                                        &[connection_id],
+                                                        ServerNotification::RemoteControlStatusChanged(
+                                                            status.clone(),
+                                                        ),
+                                                    )
+                                                    .await;
+                                            }
                                             processor
                                                 .connection_initialized(
                                                     connection_id,
@@ -1378,7 +1467,7 @@ pub async fn run_main_with_transport_options(
                     Some(request) = host_fork_rx.recv(), if host_fork_tasks.is_empty() && !shutdown_state.requested() => {
                         let processor = Arc::clone(&processor);
                         host_fork_tasks.spawn(async move {
-                            processor.host_recorded_fork(request).await;
+                            processor.host_recorded_fork(request, managed_local).await;
                         });
                     }
                     Some(result) = host_fork_tasks.join_next(), if !host_fork_tasks.is_empty() => {
@@ -1391,15 +1480,19 @@ pub async fn run_main_with_transport_options(
                             warn!("thread listener attachment failed: {err}");
                         }
                     }
-                    changed = remote_control_status_rx.changed() => {
-                        if changed.is_err() {
+                    status = async {
+                        let receiver = remote_control_status_rx.as_mut().expect("guarded receiver");
+                        receiver.changed().await.ok()?;
+                        Some(receiver.borrow_and_update().clone())
+                    }, if remote_control_status_rx.is_some() => {
+                        let Some(status) = status else {
+                            remote_control_status_rx = None;
+                            continue;
+                        };
+                        if remote_control_status.as_ref() == Some(&status) {
                             continue;
                         }
-                        let status = remote_control_status_rx.borrow().clone();
-                        if remote_control_status == status {
-                            continue;
-                        }
-                        remote_control_status = status.clone();
+                        remote_control_status = Some(status.clone());
                         let notification = ServerNotification::RemoteControlStatusChanged(status);
                         initialize_notification_sender
                             .send_server_notification(notification)
@@ -1479,6 +1572,9 @@ pub async fn run_main_with_transport_options(
         }
     });
 
+    if let Some(ready) = managed_local_ready {
+        let _ = ready.send(ManagedLocalConnector::new(transport_event_tx.clone()));
+    }
     drop(transport_event_tx);
 
     if matches!(processor_handle.await, Ok(AppServerExit::Forced)) {
