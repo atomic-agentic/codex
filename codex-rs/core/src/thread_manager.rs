@@ -1954,7 +1954,7 @@ impl ThreadManager {
             )
             .await;
         let multi_agent_version = if host_owns_policy {
-            options.config.multi_agent_version_override()
+            options.config.multi_agent_version_from_features()
         } else {
             self.state
                 .effective_multi_agent_version_for_spawn(
