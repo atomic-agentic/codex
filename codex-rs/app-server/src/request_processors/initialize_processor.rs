@@ -192,7 +192,9 @@ impl InitializeRequestProcessor {
             originator,
             self.rpc_transport,
         );
-        set_default_client_residency_requirement(self.config.enforce_residency.value());
+        if !managed_local {
+            set_default_client_residency_requirement(self.config.enforce_residency.value());
+        }
         if mutates_global_identity && let Ok(mut suffix) = USER_AGENT_SUFFIX.lock() {
             *suffix = Some(user_agent_suffix);
         }
