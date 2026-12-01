@@ -706,9 +706,13 @@ async fn run_main_impl(
             .map_err(std::io::Error::other)?,
     };
     config_manager.update_managed_config_loader(auth_manager.clone(), &config);
-    config_manager
-        .sync_default_client_residency_requirement()
-        .await;
+    // As with managed initialize, a managed local host must leave the
+    // process-wide residency default to the ordinary client.
+    if !managed_local {
+        config_manager
+            .sync_default_client_residency_requirement()
+            .await;
+    }
 
     #[cfg(target_os = "macos")]
     let local_runtime_paths = local_runtime_paths.with_allowed_symlinked_codex_home(
