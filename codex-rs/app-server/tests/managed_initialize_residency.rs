@@ -9,6 +9,7 @@ use codex_app_server::PluginStartupTasks;
 use codex_app_server::run_main_with_managed_local_transport;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_transport::OutgoingMessage;
+use codex_arg0::Arg0DispatchPaths;
 use codex_config::Constrained;
 use codex_core::config::Config;
 use codex_core::config::ConfigBuilder;
@@ -17,6 +18,7 @@ use codex_login::default_client::ResidencyRequirement;
 use codex_login::default_client::default_headers;
 use codex_login::default_client::set_default_client_residency_requirement;
 use codex_protocol::protocol::SessionSource;
+use codex_utils_cargo_bin::cargo_bin;
 use serde_json::json;
 use std::sync::Arc;
 use std::time::Duration;
@@ -47,7 +49,10 @@ async fn managed_initialize_preserves_the_existing_residency_header() -> Result<
     };
     let (ready, connector) = oneshot::channel();
     let server = tokio::spawn(run_main_with_managed_local_transport(
-        Default::default(),
+        Arg0DispatchPaths {
+            codex_self_exe: Some(cargo_bin("codex-app-server")?),
+            ..Default::default()
+        },
         Default::default(),
         Default::default(),
         /*strict_config*/ true,
@@ -57,10 +62,20 @@ async fn managed_initialize_preserves_the_existing_residency_header() -> Result<
         ready,
     ));
     let wait = Duration::from_secs(30);
-    let connector = timeout(wait, connector)
-        .await
-        .context("managed server startup timed out")?
-        .context("managed server stopped before it was ready")?;
+    let connector = match timeout(wait, connector).await {
+        Ok(Ok(connector)) => connector,
+        Ok(Err(error)) => {
+            server
+                .await
+                .context("managed server task failed during startup")?
+                .context("managed server startup failed")?;
+            return Err(error).context("managed server exited without sending its connector");
+        }
+        Err(error) => {
+            server.abort();
+            return Err(error).context("managed server startup timed out");
+        }
+    };
 
     // Set an effective requirement after startup so the managed connection
     // must preserve a value different from its host's initialization config.
