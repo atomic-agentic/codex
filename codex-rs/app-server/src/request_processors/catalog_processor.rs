@@ -767,6 +767,9 @@ impl CatalogRequestProcessor {
             }
         };
         let edits = vec![edit];
+        if let Some(why) = self.config_manager.config_write_refused() {
+            return Err(invalid_request(why));
+        }
         ConfigEditsBuilder::new(&self.config.codex_home)
             .with_edits(edits)
             .apply()

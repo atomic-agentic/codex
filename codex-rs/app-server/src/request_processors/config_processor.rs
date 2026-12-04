@@ -403,6 +403,10 @@ async fn reload_user_config_inner(config_manager: &ConfigManager, thread_manager
     if let Err(err) = config_manager.load_config_layers(/*cwd*/ None).await {
         tracing::warn!("failed to rebuild user config for runtime refresh: {err}");
         for thread_id in thread_manager.list_thread_ids().await {
+            // A thread whose configuration its host keeps is left as it is.
+            if config_manager.thread_refresh_refused(thread_id) {
+                continue;
+            }
             if let Ok(thread) = thread_manager.get_thread(thread_id).await {
                 thread.disable_mcp_enterprise_auth().await;
             }
@@ -1067,6 +1071,76 @@ client_id = "mcp-client"
         assert_eq!(
             refreshed.tool_suggest.disabled_tools,
             vec![ToolSuggestDisabledTool::connector("calendar")]
+        );
+        Ok(())
+    }
+
+    /// A host that keeps every thread out of a configuration refresh.
+    struct KeepsEveryThread;
+
+    impl crate::AppServerHost for KeepsEveryThread {
+        fn thread_config_refresh_refused(&self, _thread_id: codex_protocol::ThreadId) -> bool {
+            true
+        }
+    }
+
+    /// Whether a thread's configuration is left as it was when a reload of
+    /// the user configuration cannot load it, under a host that keeps every
+    /// thread out of a refresh (`keeps`) or with none.
+    async fn config_kept_when_the_reload_cannot_load(keeps: bool) -> anyhow::Result<bool> {
+        let home = tempfile::tempdir()?;
+        let host = keeps.then(|| {
+            crate::AppServerHostHandle::new(
+                Arc::new(KeepsEveryThread) as Arc<dyn crate::AppServerHost>
+            )
+        });
+        let config_manager = ConfigManager::new_for_tests(
+            home.path().to_path_buf(),
+            Vec::new(),
+            LoaderOverrides::without_managed_config_for_tests(),
+            CloudConfigBundleLoader::default(),
+        )
+        .with_host(host);
+        let initial = config_manager
+            .load_latest_config(Some(home.path().to_path_buf()))
+            .await?;
+        let thread_manager = codex_core::test_support::thread_manager_with_models_provider_and_home(
+            CodexAuth::from_api_key("dummy"),
+            initial.model_provider.clone(),
+            initial.codex_home.to_path_buf(),
+            Arc::new(EnvironmentManager::default_for_tests()),
+        );
+        let thread = thread_manager
+            .start_thread(codex_core::StartThreadOptions::new(initial))
+            .await?
+            .thread;
+        let before = thread.config().await;
+        // The user configuration no longer parses, so the reload takes its
+        // error branch, which otherwise disables every thread's enterprise
+        // MCP authentication.
+        std::fs::write(
+            home.path().join(codex_config::CONFIG_TOML_FILE),
+            "[features",
+        )?;
+        reload_user_config(&config_manager, &thread_manager).await;
+        Ok(Arc::ptr_eq(&before, &thread.config().await))
+    }
+
+    #[tokio::test]
+    async fn a_failed_reload_leaves_the_threads_a_host_keeps() -> anyhow::Result<()> {
+        assert!(
+            config_kept_when_the_reload_cannot_load(/*keeps*/ true).await?,
+            "the failed reload changed a thread its host keeps"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn a_failed_reload_changes_the_threads_of_a_server_without_a_host() -> anyhow::Result<()>
+    {
+        assert!(
+            !config_kept_when_the_reload_cannot_load(/*keeps*/ false).await?,
+            "the failed reload left the thread as it was"
         );
         Ok(())
     }

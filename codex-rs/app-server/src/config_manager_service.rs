@@ -313,6 +313,14 @@ impl ConfigManager {
         expected_version: Option<String>,
         edits: Vec<(String, JsonValue, MergeStrategy)>,
     ) -> Result<ConfigWriteResponse, ConfigManagerError> {
+        // Every write of the user configuration, whichever request or task
+        // makes it, comes here: a host that refuses them has none made.
+        if let Some(why) = self.config_write_refused() {
+            return Err(ConfigManagerError::write(
+                ConfigWriteErrorCode::ConfigLayerReadonly,
+                why,
+            ));
+        }
         let allowed_path = self
             .user_config_path()
             .map_err(|err| ConfigManagerError::io("failed to resolve user config path", err))?;

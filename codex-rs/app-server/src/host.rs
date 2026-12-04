@@ -146,8 +146,29 @@ pub trait AppServerHost: Send + Sync {
     /// uninstalling, reconciling or checking out a plugin, adding, removing or
     /// upgrading a marketplace, importing another agent's configuration, and
     /// refreshing the threads' MCP servers. A refused request writes nothing
-    /// and reloads nothing; its client gets the reason. `None` lets it go on.
+    /// and reloads nothing; its client gets the reason. While it answers
+    /// `Some`, the server's configuration writes are refused whatever
+    /// request or task makes them, not only these requests: every write of
+    /// its user configuration (`config.toml` in its Codex home) through its
+    /// configuration manager, such as a provider's setup, a sign-out's
+    /// clearing of a provider, or a plugin's hooks trusted in the background;
+    /// a skill's enablement; and a thread's project trusted on its start,
+    /// which is kept in memory for that thread instead. What a thread's own
+    /// tools write (an MCP tool's approval remembered, a Windows sandbox's
+    /// setup) is outside this. `None` lets it go on.
     fn config_write_refused(&self) -> Option<String> {
+        None
+    }
+
+    /// Whether a request that signs the server in or out is refused, and
+    /// why: starting a sign-in (`account/login/start`), a gateway's OAuth
+    /// sign-in (`account/gatewayOAuth/login`), signing out
+    /// (`account/logout`), and setting up Amazon Bedrock or Google Cloud
+    /// (`account/bedrock/setup`, `account/gcp/setup`). A refused request
+    /// signs nothing in or out and writes nothing; its client gets the
+    /// reason. Reading the account (`account/read`) is never refused. `None`
+    /// lets it go on.
+    fn account_change_refused(&self) -> Option<String> {
         None
     }
 
